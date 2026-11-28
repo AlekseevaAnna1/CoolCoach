@@ -25,7 +25,7 @@ class Exercise(Base):
 
     exercise_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(45), unique=True, nullable=False)
-    description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    description: Mapped[str | None] = mapped_column(String(500), nullable=True)
     target_muscle_group: Mapped[TargetMuscleGroup | None] = mapped_column(
         Enum(
             TargetMuscleGroup,
