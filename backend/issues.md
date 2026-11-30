@@ -19,3 +19,34 @@
 - `POST /auth/login` — 200
 - `GET /auth/me` — 200, `user_id` 2, имя `Agent`
 - `POST /auth/password-reset` для неизвестного email — 404, `detail`: `No user with this email was found`
+
+## 30 ноября 2026
+
+Повод: добавлен WebSocket `/workouts/live`. Пользователь `test_user@example.com`. Проверка клиентом внутри процесса, без браузера.
+
+Сценарий: вход, живое соединение с неверным токеном, пустой список точек, 33 одинаковые точки для приседания, сообщение `stop`, номер упражнения вне 1–15.
+
+Ошибок нет.
+
+- `POST /auth/login` — 200
+- неверный токен — `detail`: `Invalid token`, соединение закрыто
+- пустые точки — `counter` 0, `errors` пустой
+- 33 точки — `counter` 0, фраза `КАЛИБРОВКА... Встаньте ровно!`
+- `stop` — `counter` 0, `duration_sec` 0, пустой список ошибок для базы
+- `exercise_id` 99 — `detail`: `Expected token and exercise_id from 1 to 15`
+
+## 30 ноября 2026, сервер на порту 8000
+
+Повод: повторная проверка `WS /workouts/live` на `http://127.0.0.1:8000`. Пользователь `test_user@example.com`.
+
+Сценарий: вход, сброс пароля для неизвестного адреса, живое соединение с неверным токеном, пустой список точек, 33 одинаковые точки для приседания, сообщение `stop`, номер упражнения вне 1–15.
+
+Ошибок нет.
+
+- `POST /auth/login` — 200
+- `POST /auth/password-reset` для неизвестного email — 404, `detail`: `No user with this email was found`
+- `WS /workouts/live`, неверный токен — `detail`: `Invalid token`, соединение закрыто
+- `WS /workouts/live`, пустые точки — `counter` 0, `errors` пустой
+- `WS /workouts/live`, 33 точки — `counter` 0, фраза `КАЛИБРОВКА... Встаньте ровно!`
+- `WS /workouts/live`, `stop` — `counter` 0, `duration_sec` 0, пустой список ошибок для базы
+- `WS /workouts/live`, `exercise_id` 99 — `detail`: `Expected token and exercise_id from 1 to 15`

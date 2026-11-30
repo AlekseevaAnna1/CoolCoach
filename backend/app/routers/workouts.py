@@ -1,16 +1,23 @@
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, WebSocket, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.user import User
 from app.schemas.workout_session import WorkoutHistoryItem, WorkoutSessionCreate, WorkoutSessionRead
 from app.services.auth import get_current_user
+from app.services.live_workout import handle_live_workout
 from app.services.workouts import create_workout, delete_workout, list_workouts_on_date
 
 router = APIRouter()
+
+
+# Живая тренировка: точки тела приходят по WebSocket, результат в базу не пишется.
+@router.websocket("/live")
+async def live_workout(websocket: WebSocket) -> None:
+    await handle_live_workout(websocket)
 
 
 # Сохранение законченной тренировки.
