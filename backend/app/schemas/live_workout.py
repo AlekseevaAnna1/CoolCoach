@@ -13,10 +13,11 @@ class LivePoint(BaseModel):
     y: float
 
 
-# Ответ на каждый кадр.
+# Ответ на каждый кадр. speech — фраза тренера по первой ошибке.
 class LiveFrame(BaseModel):
     counter: int
     errors: list[str]
+    speech: str = ""
 
 
 # Ошибка для итогового POST /workouts.

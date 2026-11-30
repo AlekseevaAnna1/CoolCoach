@@ -1,3 +1,4 @@
+import asyncio
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,24 @@ from app.services.security import read_access_token_subject
 
 AI_MODEL_DIR = Path(__file__).resolve().parents[3] / "ai_model"
 POINT_COUNT = 33
+SPEECH_INTERVAL_SEC = 2
+EXERCISE_NAMES = {
+    1: "Приседания",
+    2: "Отжимания",
+    3: "Выпады",
+    4: "Ягодичный мостик",
+    5: "Пресс (подъёмы корпуса)",
+    6: "Планка",
+    7: "Боковая планка",
+    8: "Обратные выпады",
+    9: "Подъёмы на носки",
+    10: "Разведение гантелей",
+    11: "Подъёмы ног лёжа",
+    12: "Альпинист",
+    13: "Супермен",
+    14: "Сгибание рук с гантелями",
+    15: "Велосипед",
+}
 
 
 class Landmark:
@@ -61,6 +80,32 @@ def _exercise_classes() -> dict[int, type]:
     }
 
 
+def _coach_phrase(exercise_name: str, error_text: str) -> str:
+    model_dir = str(AI_MODEL_DIR)
+    if model_dir not in sys.path:
+        sys.path.append(model_dir)
+    try:
+        from llm_agent import get_feedback
+    except Exception:
+        return error_text
+    return get_feedback(exercise_name, error_text)
+
+
+async def _speech_for(exercise_name: str, errors: list[str], state: dict[str, float | str]) -> str:
+    if not errors:
+        return ""
+    phrase = errors[0]
+    now = time.monotonic()
+    same_phrase = state.get("phrase") == phrase
+    if same_phrase and now - float(state.get("at", 0)) < SPEECH_INTERVAL_SEC:
+        return str(state.get("speech", phrase))
+    speech = await asyncio.to_thread(_coach_phrase, exercise_name, phrase)
+    state["phrase"] = phrase
+    state["at"] = now
+    state["speech"] = speech
+    return speech
+
+
 async def _token_is_valid(token: str) -> bool:
     subject = read_access_token_subject(token)
     if subject is None or not subject.isdigit():
@@ -89,8 +134,10 @@ async def handle_live_workout(websocket: WebSocket) -> None:
         return
 
     exercise = _exercise_classes()[start.exercise_id]()
+    exercise_name = EXERCISE_NAMES[start.exercise_id]
     started = time.monotonic()
     points_adapter = TypeAdapter(list[LivePoint])
+    speech_state: dict[str, float | str] = {}
     try:
         while True:
             message = await websocket.receive_json()
@@ -127,7 +174,9 @@ async def handle_live_workout(websocket: WebSocket) -> None:
             landmarks = [Landmark(point.x, point.y) for point in points]
             workout_time = time.monotonic() - started
             exercise.process(landmarks, workout_time)
-            frame = LiveFrame(counter=exercise.counter, errors=list(exercise.current_errors))
+            errors = list(exercise.current_errors)
+            speech = await _speech_for(exercise_name, errors, speech_state)
+            frame = LiveFrame(counter=exercise.counter, errors=errors, speech=speech)
             await websocket.send_json(frame.model_dump())
     except WebSocketDisconnect:
         return

@@ -50,3 +50,28 @@
 - `WS /workouts/live`, 33 точки — `counter` 0, фраза `КАЛИБРОВКА... Встаньте ровно!`
 - `WS /workouts/live`, `stop` — `counter` 0, `duration_sec` 0, пустой список ошибок для базы
 - `WS /workouts/live`, `exercise_id` 99 — `detail`: `Expected token and exercise_id from 1 to 15`
+
+## 30 ноября 2026, фраза тренера
+
+Повод: в ответ кадра `WS /workouts/live` добавлено поле `speech`. Пользователь `test_user@example.com`. Ключа `KODIK_API_KEY` в окружении модели нет, поэтому фраза совпала с исходной ошибкой.
+
+Сценарий: вход и один кадр приседания.
+
+Ошибок нет.
+
+- `POST /auth/login` — 200
+- `WS /workouts/live`, 33 точки — `errors`: `КАЛИБРОВКА... Встаньте ровно!`, `speech` той же длины 29
+
+## 30 ноября 2026, проверка speech на порту 8000
+
+Повод: повторная проверка поля `speech` на `http://127.0.0.1:8000`. Пользователь `test_user@example.com`.
+
+Сценарий: вход, сброс пароля для неизвестного адреса, пустой список точек, 33 одинаковые точки для приседания, сообщение `stop`.
+
+Ошибок нет.
+
+- `POST /auth/login` — 200
+- `POST /auth/password-reset` для неизвестного email — 404, `detail`: `No user with this email was not found`
+- `WS /workouts/live`, пустые точки — `counter` 0, `errors` пустой, `speech` пустой
+- `WS /workouts/live`, 33 точки — `counter` 0, `errors`: `КАЛИБРОВКА... Встаньте ровно!`, `speech` совпадает с этой фразой
+- `WS /workouts/live`, `stop` — `counter` 0, `duration_sec` 1, пустой список ошибок для базы
