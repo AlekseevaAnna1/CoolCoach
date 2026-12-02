@@ -5,6 +5,7 @@ import os
 import time
 import numpy as np
 import uuid # Для генерации session_id
+import sys
 
 from exercises import (
     Squat, PushUp, Lunge, GluteBridge,
@@ -12,21 +13,27 @@ from exercises import (
     CalfRaise, LateralRaise, LegRaise,
     MountainClimber, Superman, DumbbellCurl, BicycleCrunch
 )
-from llm_agent import get_feedback
-from tts_agent import speak
+# Временно отключено на этапе тестирования упражнений.
+# from llm_agent import get_feedback
+# from tts_agent import speak
 
 # ==========================================
 # 1. СКАЧИВАНИЕ МОДЕЛЕЙ
 # ==========================================
-os.makedirs('ai_model/models', exist_ok=True)
-pose_model_path = 'ai_model/models/pose_landmarker_lite.task'
+from pathlib import Path
+
+models_dir = Path(__file__).resolve().parent / "models"
+models_dir.mkdir(exist_ok=True)
+model_variant = "lite" if "--lite" in sys.argv else "full"
+pose_model_path = str(models_dir / f"pose_landmarker_{model_variant}.task")
 
 if not os.path.exists(pose_model_path):
-    print("Скачиваем модель...")
+    print(f"Скачиваем MediaPipe Pose {model_variant} (один раз)...")
     urllib.request.urlretrieve(
-        "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
-        pose_model_path
+        f"https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_{model_variant}/float16/1/pose_landmarker_{model_variant}.task",
+        pose_model_path + ".part"
     )
+    os.replace(pose_model_path + ".part", pose_model_path)
 
 BaseOptions = mp.tasks.BaseOptions
 VisionRunningMode = mp.tasks.vision.RunningMode
@@ -35,7 +42,11 @@ PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
 
 options = PoseLandmarkerOptions(
     base_options=BaseOptions(model_asset_path=pose_model_path),
-    running_mode=VisionRunningMode.VIDEO
+    running_mode=VisionRunningMode.VIDEO,
+    num_poses=1,
+    min_pose_detection_confidence=0.5,
+    min_pose_presence_confidence=0.5,
+    min_tracking_confidence=0.5
 )
 
 # ==========================================
@@ -72,6 +83,8 @@ if selected is None:
 
 _, ex_name, ExerciseClass = selected
 exercise = ExerciseClass()
+if isinstance(exercise, Squat):
+    exercise.posture_enabled = "--no-posture" not in sys.argv
 
 # Генерируем ID сессии для БД
 session_id = str(uuid.uuid4()) 
@@ -81,16 +94,90 @@ session_id = str(uuid.uuid4())
 # ==========================================
 active_points = [0, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
 smoothed_landmarks = {}
-alpha = 0.6
+alpha = 0.45
+ANALYSIS_VISIBILITY = 0.65
+DRAW_VISIBILITY = 0.40
+last_frame_timestamp_ms = -1
 
 cap = cv2.VideoCapture(0)
-last_speak_time = 0
+# Для отображения кратковременной ошибки приседания в течение 2 секунд.
+squat_warning_until = 0.0
+last_reported_rep = 0
 
 # Переменные для таймера
 workout_started = False
 start_time = 0
 countdown_duration = 3
 training_start_time = 0  # НОВОЕ: время старта самой тренировки
+
+# Отрисовка не зависит от стадии упражнения и выбранной ноги.
+DISPLAY_CONNECTIONS = (
+    (7, 0), (0, 8), (7, 11), (8, 12),
+    (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
+    (11, 23), (12, 24), (23, 24),
+    (23, 25), (25, 27), (24, 26), (26, 28),
+    (27, 29), (29, 31), (27, 31),
+    (28, 30), (30, 32), (28, 32),
+)
+DISPLAY_POINTS = sorted({i for edge in DISPLAY_CONNECTIONS for i in edge})
+display_history = {}
+
+
+def draw_pose(frame, landmarks, history):
+    if not landmarks:
+        history.clear()
+        return 0
+    h, w = frame.shape[:2]
+    pixels = {}
+    for i in DISPLAY_POINTS:
+        p = landmarks[i]
+        if not (np.isfinite(p.x) and np.isfinite(p.y)
+                and 0 <= p.x <= 1 and 0 <= p.y <= 1
+                and (p.visibility or 0.0) >= DRAW_VISIBILITY):
+            history.pop(i, None)
+            continue
+        x, y = p.x, p.y
+        if i in history:
+            px, py = history[i]
+            # Не тянем старые координаты за суставом при большом скачке.
+            if np.hypot((px - x) * w, (py - y) * h) < 0.12 * h:
+                x, y = 0.45 * px + 0.55 * x, 0.45 * py + 0.55 * y
+        history[i] = (x, y)
+        pixels[i] = (min(w - 1, int(x * w)), min(h - 1, int(y * h)))
+    for a, b in DISPLAY_CONNECTIONS:
+        if a in pixels and b in pixels:
+            cv2.line(frame, pixels[a], pixels[b], (255, 0, 255), 2)
+    for pixel in pixels.values():
+        cv2.circle(frame, pixel, 4, (0, 255, 0), -1)
+    return len(pixels)
+
+
+def leg_visibility(landmarks, indices):
+    return min((landmarks[i].visibility or 0.0) for i in indices)
+
+
+# Только отображение предупреждений: анализ находится в exercises.py.
+posture_warning_until = 0.0
+posture_warnings = []
+POSTURE_LABELS = {
+    "squat_excessive_lean": "Reduce torso lean",
+    "squat_upper_body_alignment": "Keep head aligned",
+}
+
+
+def print_posture(exercise):
+    if exercise.last_posture is None:
+        return
+    parts = []
+    for name in ("Lean", "Align"):
+        stats = exercise.last_posture[name]
+        value = stats["value"]
+        result = f"{value:.1f}°" if value is not None else "N/A"
+        parts.append(f"{name}={result} ({stats['valid']}/{stats['frames']} кадров; фильтр: {stats['filtered']})")
+    print(f"[Корпус, повторение {exercise.counter}] " + " | ".join(parts), flush=True)
+    for code, name, value in exercise.posture_events:
+        print(f"[Ошибка корпуса] {code}: {name}={value:.1f}°", flush=True)
+
 
 with PoseLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
@@ -101,9 +188,14 @@ with PoseLandmarker.create_from_options(options) as landmarker:
         frame = cv2.flip(frame, 1)
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-        frame_timestamp_ms = int(time.time() * 1000)
+        frame_timestamp_ms = max(last_frame_timestamp_ms + 1, time.monotonic_ns() // 1_000_000)
+        last_frame_timestamp_ms = frame_timestamp_ms
 
         result = landmarker.detect_for_video(mp_image, frame_timestamp_ms)
+        detected = bool(result.pose_landmarks)
+        display_landmarks = result.pose_landmarks[0] if detected else None
+        visible_count = draw_pose(frame, display_landmarks, display_history)
+
 
         # ==========================================
         # БЛОК ТАЙМЕРА
@@ -128,23 +220,41 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 cv2.putText(frame, "Приготовьтесь", (w // 2 - 100, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
             else:
                 workout_started = True
-                training_start_time = time.time() # Засекаем время начала упражнений
+                training_start_time = time.monotonic() # Засекаем время начала упражнений
 
         # ==========================================
         # ОСНОВНАЯ ЛОГИКА
         # ==========================================
+        if workout_started and not result.pose_landmarks:
+            if isinstance(exercise, Squat):
+                exercise.tracking_missing(time.monotonic() - training_start_time)
+                smoothed_landmarks.clear()
+                cv2.putText(frame, "Tracking lost - stand up", (10, 110),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+
         if workout_started and result.pose_landmarks:
             raw_landmarks = result.pose_landmarks[0]
 
             class SmoothLandmark:
-                def __init__(self, x, y):
+                def __init__(self, x, y, visibility):
                     self.x, self.y = x, y
+                    self.visibility = visibility
 
             smoothed_list = [None] * 33
 
             for i in active_points:
                 raw_x = raw_landmarks[i].x
                 raw_y = raw_landmarks[i].y
+
+                visibility = raw_landmarks[i].visibility or 0.0
+                reliable = (np.isfinite(raw_x) and np.isfinite(raw_y)
+                            and 0 <= raw_x <= 1 and 0 <= raw_y <= 1
+                            and visibility >= ANALYSIS_VISIBILITY)
+                if not reliable:
+                    smoothed_landmarks.pop(i, None)
+                    # Сохраняем совместимость со старыми классами упражнений.
+                    smoothed_list[i] = SmoothLandmark(raw_x, raw_y, 0.0)
+                    continue
 
                 if i in smoothed_landmarks:
                     prev_x, prev_y = smoothed_landmarks[i]
@@ -154,82 +264,100 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                     new_x, new_y = raw_x, raw_y
 
                 smoothed_landmarks[i] = (new_x, new_y)
-                smoothed_list[i] = SmoothLandmark(new_x, new_y)
+                smoothed_list[i] = SmoothLandmark(
+                    new_x, new_y, visibility
+                )
 
             # Считаем время с начала тренировки
-            current_workout_time = time.time() - training_start_time
+            current_workout_time = time.monotonic() - training_start_time
             
             # Передаем landmarks и время в логику
-            angle = exercise.process(smoothed_list, current_workout_time)
+            if isinstance(exercise, Squat):
+                h, w = frame.shape[:2]
+                reps_before = exercise.counter
+                angle = exercise.process(
+                    raw_landmarks, current_workout_time, aspect_ratio=w / h
+                )
+                if exercise.counter > reps_before:
+                    print_posture(exercise)
+                    posture_warnings = [POSTURE_LABELS[code] for code, _, _ in exercise.posture_events]
+                    posture_warning_until = time.monotonic() + 2.0
+                if angle is None:
+                    smoothed_landmarks.clear()
+            else:
+                angle = exercise.process(smoothed_list, current_workout_time)
 
-            # Отрисовка скелета
-            def draw_line(idx1, idx2):
-                if smoothed_list[idx1] and smoothed_list[idx2]:
-                    p1 = (int(smoothed_list[idx1].x * frame.shape[1]), int(smoothed_list[idx1].y * frame.shape[0]))
-                    p2 = (int(smoothed_list[idx2].x * frame.shape[1]), int(smoothed_list[idx2].y * frame.shape[0]))
-                    cv2.line(frame, p1, p2, (255, 0, 255), 2)
-                    cv2.circle(frame, p1, 4, (0, 255, 0), -1)
-                    cv2.circle(frame, p2, 4, (0, 255, 0), -1)
-
-            def get_center(idx1, idx2):
-                if smoothed_list[idx1] and smoothed_list[idx2]:
-                    return (
-                        int((smoothed_list[idx1].x + smoothed_list[idx2].x) / 2 * frame.shape[1]),
-                        int((smoothed_list[idx1].y + smoothed_list[idx2].y) / 2 * frame.shape[0])
+            # Отладка: фактический угол и стадия приседания.
+            if isinstance(exercise, Squat):
+                angle_text = f"Angle: {angle:.1f}" if angle is not None else "Angle: N/A"
+                cv2.putText(frame, angle_text, (10, 110),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+                cv2.putText(frame, f"Stage: {exercise.stage}", (10, 145),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+                cv2.putText(frame, f"Side: {exercise.side or '-'}", (10, 180),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+                cv2.putText(frame, exercise.status, (10, 215),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+                if exercise.raw_angle is not None:
+                    low = "-" if exercise.min_angle is None else f"{exercise.min_angle:.0f}"
+                    cv2.putText(frame, f"Raw: {exercise.raw_angle:.0f} | Min: {low}", (10, 245),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+                if "Сядьте глубже" in exercise.current_errors:
+                    squat_warning_until = time.monotonic() + 2.0
+                if exercise.counter != last_reported_rep:
+                    last_reported_rep = exercise.counter
+                    print(
+                        f"Повторение {exercise.counter}: "
+                        f"минимальный угол {exercise.last_rep_min:.1f}° "
+                        f"(raw {exercise.last_rep_raw_min:.1f}°), "
+                        f"порог {exercise.DEPTH_ANGLE}°, "
+                        f"глубина ОК: {exercise.correct_counter}, "
+                        f"ошибок: {exercise.errors}", flush=True
                     )
-                return None
-
-            # Руки
-            draw_line(11, 13); draw_line(13, 15)
-            draw_line(12, 14); draw_line(14, 16)
-            # Ноги
-            draw_line(23, 25); draw_line(25, 27)
-            draw_line(24, 26); draw_line(26, 28)
-            # Тело
-            draw_line(11, 12)
-            draw_line(11, 23); draw_line(12, 24)
-            draw_line(23, 24)
-
-            # Позвоночник и шея
-            neck = get_center(11, 12)
-            pelvis = get_center(23, 24)
-
-            if neck and pelvis:
-                cv2.line(frame, neck, pelvis, (255, 0, 255), 2)
-                nose_x = int(smoothed_list[0].x * frame.shape[1])
-                nose_y = int(smoothed_list[0].y * frame.shape[0])
-                cv2.line(frame, neck, (nose_x, nose_y), (255, 0, 255), 2)
-
-                # Голова (овал)
-                if smoothed_list[7] and smoothed_list[8]:
-                    ear_l = (int(smoothed_list[7].x * frame.shape[1]), int(smoothed_list[7].y * frame.shape[0]))
-                    ear_r = (int(smoothed_list[8].x * frame.shape[1]), int(smoothed_list[8].y * frame.shape[0]))
-                    center_x = (ear_l[0] + ear_r[0]) // 2
-                    center_y = (ear_l[1] + ear_r[1]) // 2
-                    width = abs(ear_l[0] - ear_r[0])
-                    height = int(width * 1.4)
-                    angle_head = np.degrees(np.arctan2(ear_r[1] - ear_l[1], ear_r[0] - ear_l[0]))
-                    cv2.ellipse(frame, (center_x, center_y), (width // 2 + 15, height // 2 + 15), angle_head, 0, 360, (0, 255, 255), 2)
-                    cv2.circle(frame, (nose_x, nose_y), 4, (0, 255, 0), -1)
+                if time.monotonic() < squat_warning_until:
+                    cv2.putText(frame, "Squat deeper", (10, h - 30),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
 
             # Ошибки
-            if exercise.current_errors:
+            if exercise.current_errors and not isinstance(exercise, Squat):
                 y_offset = 30
                 for err in exercise.current_errors:
                     cv2.putText(frame, err, (10, frame.shape[0] - y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
                     y_offset += 30
 
-                current_time = time.time()
-                if current_time - last_speak_time > 2.0:
-                    error_to_speak = exercise.current_errors[0]
-                    feedback = get_feedback(ex_name, error_to_speak)
-                    speak(feedback)
-                    last_speak_time = current_time
+                # LLM и озвучку вернем после проверки упражнений.
 
         # Интерфейс (Счетчик)
         if workout_started:
-            cv2.rectangle(frame, (0, 0), (400, 80), (0, 0, 0), -1)
-            cv2.putText(frame, f"{ex_name}: {exercise.counter}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
+            cv2.rectangle(frame, (0, 0), (min(frame.shape[1] - 1, 310 if isinstance(exercise, Squat) else 400), 80), (0, 0, 0), -1)
+            if isinstance(exercise, Squat):
+                # Стандартный шрифт OpenCV не поддерживает кириллицу.
+                cv2.putText(frame, f"Reps: {exercise.counter} | OK: {exercise.correct_counter}", (10, 35),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
+                cv2.putText(frame, f"Errors: {exercise.errors}", (10, 65),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            else:
+                cv2.putText(frame, f"{ex_name}: {exercise.counter}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
+
+        # Диагностика: обнаружение позы отдельно от оценки техники.
+        height = frame.shape[0]
+        status = f"Pose: {'OK' if detected else 'NOT FOUND'} | Draw: {visible_count}/{len(DISPLAY_POINTS)} | {model_variant}"
+        cv2.putText(frame, status, (10, max(20, height - 90)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+        if detected and isinstance(exercise, Squat):
+            left = leg_visibility(display_landmarks, (23, 25, 27))
+            right = leg_visibility(display_landmarks, (24, 26, 28))
+            cv2.putText(frame, f"Leg visibility L: {left:.2f} R: {right:.2f}",
+                        (10, max(40, height - 60)), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55, (0, 255, 255), 2)
+
+        # Предупреждения о корпусе после завершения повторения.
+        # Отдельно от предупреждения о глубине и от счетчика.
+        if isinstance(exercise, Squat) and time.monotonic() < posture_warning_until:
+            for i, warning in enumerate(posture_warnings):
+                y = max(20, height - 115 - 26 * i)
+                cv2.putText(frame, warning, (10, y),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
 
         cv2.imshow('CoolCoach AI', frame)
 
@@ -245,6 +373,13 @@ cv2.destroyAllWindows()
 print("\n--- ТРЕНИРОВКА ЗАВЕРШЕНА ---")
 print(f"Упражнение: {ex_name}")
 print(f"Повторений / секунд: {exercise.counter}")
+if isinstance(exercise, Squat):
+    print(f"Ошибок глубины: {exercise.error_stats.get('squat_not_deep_enough', {}).get('count', 0)}")
+    print(f"Ошибок наклона: {exercise.error_stats.get('squat_excessive_lean', {}).get('count', 0)}")
+    print(f"Ошибок положения головы: {exercise.error_stats.get('squat_upper_body_alignment', {}).get('count', 0)}")
+    print(f"Повторений с достаточной глубиной: {exercise.correct_counter}")
+    if exercise.last_rep_min is not None:
+        print(f"Минимальный угол последнего повторения: {exercise.last_rep_min:.1f}°")
 print(f"Всего зафиксировано ошибок: {exercise.errors}")
 
 errors_for_db = []
