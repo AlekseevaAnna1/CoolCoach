@@ -122,6 +122,8 @@ REP_QUALITY_LABELS = {
 # Для отображения кратковременной ошибки приседания в течение 2 секунд.
 squat_warning_until = 0.0
 last_reported_rep = 0
+bridge_warning_until = 0.0
+bridge_warnings = []
 pushup_warning_until = 0.0
 pushup_posture_warnings = []
 lunge_warning_until = 0.0
@@ -260,7 +262,7 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 smoothed_landmarks.clear()
                 cv2.putText(frame, "Tracking lost - stand up", (10, 110),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
-            elif isinstance(exercise, (PushUp, Lunge)):
+            elif isinstance(exercise, (PushUp, Lunge, GluteBridge)):
                 exercise.tracking_missing(time.monotonic() - training_start_time)
                 smoothed_landmarks.clear()
                 cv2.putText(frame, exercise.status, (10, 110),
@@ -395,6 +397,34 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                           f"порог {exercise.DEPTH_ANGLE}°, заднее колено {back}, наклон корпуса {lean}, "
                           f"глубина ОК: {exercise.correct_counter}, ошибок: {exercise.errors}; "
                           f"оценка: {REP_QUALITY_LABELS[exercise.last_rep_quality]}", flush=True)
+            elif isinstance(exercise, GluteBridge):
+                h, w = frame.shape[:2]
+                angle = exercise.process(raw_landmarks, current_workout_time, aspect_ratio=w / h)
+                angle_text = f"Hip angle: {angle:.1f}" if angle is not None else "Hip angle: N/A"
+                base = "-" if exercise.baseline is None else f"{exercise.baseline:.0f}"
+                for y, text in ((110, angle_text), (145, f"Stage: {exercise.stage}"),
+                                (180, f"Side: {exercise.side or '-'} | Base: {base}"),
+                                (215, exercise.status)):
+                    cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.6, (0, 255, 255), 2)
+                if exercise.stage != "down":
+                    bridge_warnings = []
+                    bridge_warning_until = 0.0
+                if exercise.counter != last_reported_rep:
+                    bridge_warnings = list(exercise.current_errors)
+                    bridge_warning_until = time.monotonic() + 2.0
+                    last_reported_rep = exercise.counter
+                    for name, stats in exercise.last_posture.items():
+                        unit = "%" if name.startswith("Hip") else "°"
+                        value = "N/A" if stats["value"] is None else f"{stats['value']:.1f}{unit}"
+                        print(f"[Техника, повторение {exercise.counter}] {name}={value} "
+                              f"({stats['valid']}/{stats['frames']} кадров; фильтр: {stats['filtered']})", flush=True)
+                    for code, value, unit, limit in exercise.posture_events:
+                        print(f"[Ошибка техники] {code}: {value:.1f}{unit} (граница {limit})", flush=True)
+                    print(f"Повторение {exercise.counter}: максимальный угол таза {exercise.last_rep_max:.1f}° "
+                          f"(raw {exercise.last_rep_raw_max:.1f}°), порог {exercise.HEIGHT_ANGLE}°, "
+                          f"высота ОК: {exercise.correct_counter}, ошибок: {exercise.errors}; "
+                          f"оценка: {REP_QUALITY_LABELS[exercise.last_rep_quality]}", flush=True)
             else:
                 angle = exercise.process(smoothed_list, current_workout_time)
 
@@ -431,7 +461,7 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
 
             # Ошибки
-            if exercise.current_errors and not isinstance(exercise, (Squat, PushUp, Lunge)):
+            if exercise.current_errors and not isinstance(exercise, (Squat, PushUp, Lunge, GluteBridge)):
                 y_offset = 30
                 for err in exercise.current_errors:
                     cv2.putText(frame, err, (10, frame.shape[0] - y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
@@ -441,10 +471,11 @@ with PoseLandmarker.create_from_options(options) as landmarker:
 
         # Интерфейс (Счетчик)
         if workout_started:
-            cv2.rectangle(frame, (0, 0), (min(frame.shape[1] - 1, 460 if isinstance(exercise, (Squat, PushUp, Lunge)) else 400), 80), (0, 0, 0), -1)
-            if isinstance(exercise, (Squat, PushUp, Lunge)):
+            cv2.rectangle(frame, (0, 0), (min(frame.shape[1] - 1, 460 if isinstance(exercise, (Squat, PushUp, Lunge, GluteBridge)) else 400), 80), (0, 0, 0), -1)
+            if isinstance(exercise, (Squat, PushUp, Lunge, GluteBridge)):
                 # Стандартный шрифт OpenCV не поддерживает кириллицу.
-                cv2.putText(frame, f"Reps: {exercise.counter} | Depth OK: {exercise.correct_counter}", (10, 35),
+                quality_label = "Height OK" if isinstance(exercise, GluteBridge) else "Depth OK"
+                cv2.putText(frame, f"Reps: {exercise.counter} | {quality_label}: {exercise.correct_counter}", (10, 35),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
                 cv2.putText(frame, f"Good: {exercise.correct_reps} Bad: {exercise.incorrect_reps} "
                             f"N/A: {exercise.unassessed_reps} Err: {exercise.errors}", (10, 65),
@@ -479,6 +510,12 @@ with PoseLandmarker.create_from_options(options) as landmarker:
         if (isinstance(exercise, Lunge) and detected and angle is not None
                 and exercise.stage == "up" and time.monotonic() < lunge_warning_until):
             for i, warning in enumerate(lunge_warnings):
+                cv2.putText(frame, "Last rep: " + warning, (10, max(20, height - 115 - 26 * i)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+
+        if (isinstance(exercise, GluteBridge) and detected and angle is not None
+                and exercise.stage == "down" and time.monotonic() < bridge_warning_until):
+            for i, warning in enumerate(bridge_warnings):
                 cv2.putText(frame, "Last rep: " + warning, (10, max(20, height - 115 - 26 * i)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
 
@@ -527,7 +564,14 @@ if isinstance(exercise, Lunge):
     print(f"Повторений с достаточной глубиной: {exercise.correct_counter}")
     print(f"Ошибок наклона корпуса: {exercise.error_stats.get('lunge_excessive_lean', {}).get('count', 0)}")
     print(f"Ошибок сгибания заднего колена: {exercise.error_stats.get('lunge_back_knee_not_bent', {}).get('count', 0)}")
-if isinstance(exercise, (Squat, PushUp, Lunge)):
+if isinstance(exercise, GluteBridge):
+    print(f"Ошибок высоты подъема: {exercise.error_stats.get('bridge_not_high_enough', {}).get('count', 0)}")
+    print(f"Повторений с достаточной высотой: {exercise.correct_counter}")
+    if exercise.last_rep_max is not None:
+        print(f"Максимальный угол таза последнего повторения: {exercise.last_rep_max:.1f}°")
+    print(f"Ошибок чрезмерного подъема таза: {exercise.error_stats.get('bridge_hips_too_high', {}).get('count', 0)}")
+    print(f"Ошибок положения колена: {exercise.error_stats.get('bridge_knee_position', {}).get('count', 0)}")
+if isinstance(exercise, (Squat, PushUp, Lunge, GluteBridge)):
     print(f"Повторений без зарегистрированных ошибок: {exercise.correct_reps}")
     print(f"Повторений с ошибками: {exercise.incorrect_reps}")
     print(f"Повторений с недостаточными данными: {exercise.unassessed_reps}")
