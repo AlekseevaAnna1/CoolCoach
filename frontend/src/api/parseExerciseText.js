@@ -20,8 +20,11 @@
 //   2. Отведи таз назад и плавно опускайся, сохраняя спину прямой.
 //
 // Правила разбора:
-// - null, пустая строка и строка без маркера целиком становятся описанием,
-//   список шагов пустой.
+// - null, пустая строка и строка без маркера и без нумерации целиком
+//   становятся описанием, список шагов пустой.
+// - Если маркера нет, но текст начинается с «1. … 2. …», шаги режутся по
+//   номерам. Так приходит каталог из GET /exercises. Текст до «1.» остаётся
+//   описанием.
 // - Маркер — отдельная строка, которая после trim равна «Как выполнять:».
 //   Регистр не учитывается.
 // - Всё до маркера — описание. Пустые строки по краям снимаются.
@@ -34,6 +37,27 @@
 const STEPS_MARKER = 'как выполнять:';
 const STEP_LINE = /^\d+\.\s*(.+)$/;
 
+function splitNumberedSteps(text) {
+  const marks = [...text.matchAll(/(?:^|\s)(\d+)\.\s+/g)];
+  if (marks.length === 0 || marks[0][1] !== '1') {
+    return null;
+  }
+  const steps = marks
+    .map((mark, index) => {
+      const start = mark.index + mark[0].length;
+      const end = index + 1 < marks.length ? marks[index + 1].index : text.length;
+      return text.slice(start, end).trim();
+    })
+    .filter((step) => step.length > 0);
+  if (steps.length === 0) {
+    return null;
+  }
+  return {
+    description: text.slice(0, marks[0].index).trim(),
+    steps,
+  };
+}
+
 export function parseExerciseText(description) {
   if (typeof description !== 'string') {
     return { description: '', steps: [] };
@@ -43,7 +67,7 @@ export function parseExerciseText(description) {
   const markerIndex = lines.findIndex((line) => line.trim().toLowerCase() === STEPS_MARKER);
 
   if (markerIndex === -1) {
-    return { description: description.trim(), steps: [] };
+    return splitNumberedSteps(description) ?? { description: description.trim(), steps: [] };
   }
 
   const steps = lines

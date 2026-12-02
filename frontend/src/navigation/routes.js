@@ -3,6 +3,7 @@ export const routes = {
   login: 'Login',
   home: 'Home',
   profile: 'Profile',
+  history: 'History',
   exercise: 'Exercise',
   workout: 'Workout',
   // Экран камеры ещё не подключён. Кнопка уже вызывает navigate(routes.camera).
@@ -23,7 +24,8 @@ export function subscribe(listener) {
 }
 
 // Call sites stay as navigate(routes.*, params).
-// Profile, Workout, Camera and PasswordReset still have no screen: the log is the stub.
+// Profile, Workout, Camera and PasswordReset still have no screen:
+// the log is the stub. Нижняя плашка вызывает routes.profile и routes.history.
 export function navigate(route, params) {
   const nextParams = params ?? {};
   console.log(`navigate: ${route}`, nextParams);

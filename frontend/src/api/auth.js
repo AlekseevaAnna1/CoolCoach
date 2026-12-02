@@ -22,6 +22,10 @@ export function getSessionUser() {
   return session ? session.user : null;
 }
 
+export function getAccessToken() {
+  return session && session.token ? session.token.access_token : null;
+}
+
 export function validateName(name) {
   const value = name.trim();
   if (!value) {

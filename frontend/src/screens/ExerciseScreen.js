@@ -1,16 +1,46 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ApiError } from '../api/client';
 import { loadExercise } from '../api/home';
 import { parseExerciseText, stepCountLabel } from '../api/parseExerciseText';
 import { muscleLabel } from '../constants/muscleGroups';
 import { navigate, routes } from '../navigation/routes';
 
 export default function ExerciseScreen({ exerciseId }) {
-  const exercise = useMemo(() => loadExercise(exerciseId), [exerciseId]);
+  const [exercise, setExercise] = useState(null);
+  const [status, setStatus] = useState('Загрузка…');
   const text = useMemo(
     () => parseExerciseText(exercise ? exercise.description : null),
     [exercise],
   );
+
+  useEffect(() => {
+    let active = true;
+    setExercise(null);
+    setStatus('Загрузка…');
+    loadExercise(exerciseId)
+      .then((next) => {
+        if (!active) {
+          return;
+        }
+        setExercise(next);
+        setStatus('');
+      })
+      .catch((error) => {
+        if (!active) {
+          return;
+        }
+        setExercise(null);
+        if (error instanceof ApiError && error.status === 404) {
+          setStatus('Упражнение не найдено');
+          return;
+        }
+        setStatus(error instanceof ApiError && error.message ? error.message : 'Не удалось загрузить упражнение');
+      });
+    return () => {
+      active = false;
+    };
+  }, [exerciseId]);
 
   return (
     <ScrollView contentContainerStyle={styles.content}>
@@ -58,7 +88,7 @@ export default function ExerciseScreen({ exerciseId }) {
           <Text>Видео обрабатывается только на устройстве</Text>
         </View>
       ) : (
-        <Text>Упражнение не найдено</Text>
+        <Text>{status}</Text>
       )}
     </ScrollView>
   );
