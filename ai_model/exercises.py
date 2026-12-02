@@ -1324,17 +1324,28 @@ class GluteBridge(BaseExercise):
         return angle
 
 class Crunch(BaseExercise):
-    """Скручивания лежа, камера сбоку. Пороги экспериментальные."""
-    HEIGHT_DELTA = 20.0
-    START_DELTA = 7.0
+    """Полные подъемы корпуса из положения лежа, камера сбоку."""
+    HEIGHT_DELTA = 55.0
+    HEIGHT_TILT = 70.0
+    START_DELTA = 12.0
     RETURN_DELTA = 5.0
     CALIBRATION_TILT = 18.0
     CALIBRATION_SEC = 0.30
     CALIBRATION_RANGE = 5.0
     MIN_VISIBILITY = 0.45
     LOSS_GRACE = 0.65
-    MIN_REP_SEC = 0.25
-    SIDES = {"left": (7, 11, 23), "right": (8, 12, 24)}
+    MIN_REP_SEC = 0.45
+    # Experimental technique thresholds; independent of the repetition FSM.
+    TECH_MIN_FILTERED = 5
+    TECH_MIN_COVERAGE = 0.60
+    TECH_MIN_VIOLATIONS = 3
+    TECH_CONFIRM_SEC = 0.20
+    HIP_LIFT_LIMIT = 20.0
+    FOOT_SHIFT_LIMIT = 25.0
+    HEAD_LOW_LIMIT = 110.0
+    HEAD_DELTA_LIMIT = 35.0
+    HEAD_LOW_RISE = 35.0
+    SIDES = {"left": (7, 11, 23, 25, 27), "right": (8, 12, 24, 26, 28)}
 
     def __init__(self):
         super().__init__()
@@ -1350,8 +1361,12 @@ class Crunch(BaseExercise):
     def tracking_lost(self):
         self.stage = "waiting"
         self.side = None
-        self.status = "Lie down - keep shoulders low"
+        self.status = "Lie down with knees bent"
         self.baseline = None
+        self.direction = None
+        self.hip_angle = None
+        self.knee_angle = None
+        self.rep_missing = False
         self.raw_angle = None
         self.rise = None
         self.history = deque(maxlen=3)
@@ -1365,24 +1380,42 @@ class Crunch(BaseExercise):
         self.hip_origin = None
         self.torso_length = None
         self.current_errors = []
+        self.tech_reference_frames = deque(maxlen=30)
+        self.tech_reference = {}
         self._clear_samples()
 
     def _clear_samples(self):
         self.frames = 0
-        self.valid = {"Align": 0, "Hip shift": 0}
+        self.valid = {"Align": 0, "Hip shift": 0, "Hip angle": 0, "Knee angle": 0}
         self.values = {name: [] for name in self.valid}
         self.tech_history = {name: deque(maxlen=3) for name in self.valid}
+        self.check_names = ("Hip lift", "Foot shift", "Head low angle", "Head delta")
+        self.check_frames = dict.fromkeys(self.check_names, 0)
+        self.check_valid = dict.fromkeys(self.check_names, 0)
+        self.check_history = {name: deque(maxlen=3) for name in self.check_names}
+        self.check_values = {name: [] for name in self.check_names}
+        self.check_run = {name: None for name in ("hip", "foot", "head")}
+        self.check_confirmed = dict.fromkeys(self.check_run, False)
 
     def tracking_missing(self, workout_time, reason="Pose missing"):
         self.current_errors = []
         self.raw_angle = self.rise = None
+        self.hip_angle = self.knee_angle = None
         self.history.clear()
         self.calibration.clear()
         self.pending = 0
         for hist in self.tech_history.values():
             hist.clear()
+        for hist in self.check_history.values():
+            hist.clear()
+        self.check_run = dict.fromkeys(self.check_run, None)
+        self.tech_reference_frames.clear()
+        if self.stage == "going_up":
+            for name in self.check_names:
+                self.check_frames[name] += 1
         if self.stage == "going_up":
             self.frames += 1
+            self.rep_missing = True
         if self.invalid_since is None:
             self.invalid_since = workout_time
         if (workout_time - self.invalid_since >= self.LOSS_GRACE or
@@ -1406,27 +1439,123 @@ class Crunch(BaseExercise):
 
     def _candidates(self, landmarks, aspect):
         options = {}
-        for side, (e, s, h) in self.SIDES.items():
+        for side, (e, s, h, k, a) in self.SIDES.items():
             sh, hip = (self._point(landmarks, i, aspect) for i in (s, h))
             if sh is None or hip is None:
                 continue
             length = math.dist(sh, hip)
             if length < 0.04:
                 continue
-            tilt = math.degrees(math.atan2(hip[1] - sh[1], abs(hip[0] - sh[0])))
+            dx = sh[0] - hip[0]
+            horizontal = abs(dx) if self.direction is None else self.direction * dx
+            tilt = math.degrees(math.atan2(hip[1] - sh[1], horizontal))
             options[side] = (min(landmarks[s].visibility, landmarks[h].visibility),
-                             tilt, sh, hip, self._point(landmarks, e, aspect), length)
+                             tilt, sh, hip, self._point(landmarks, e, aspect), length,
+                             self._point(landmarks, k, aspect), self._point(landmarks, a, aspect))
         return options
 
-    def _sample(self, candidate):
+    @staticmethod
+    def _head_alignment(candidate):
+        _, _, sh, hip, ear, length, _, _ = candidate
+        if ear is None or math.dist(ear, sh) < 0.015:
+            return None
+        a = (ear[0] - sh[0], ear[1] - sh[1])
+        b = (hip[0] - sh[0], hip[1] - sh[1])
+        cosine = sum(x*y for x, y in zip(a, b)) / (math.hypot(*a) * length)
+        return math.degrees(math.acos(max(-1., min(1., cosine))))
+
+    def _remember_bottom(self, candidate, now):
+        # Only a quiet bottom pose can provide a reference for the next rep.
+        _, _, _, hip, _, length, _, ankle = candidate
+        self.tech_reference_frames.append((now, hip, ankle, length, self._head_alignment(candidate)))
+        while self.tech_reference_frames and now - self.tech_reference_frames[0][0] > 0.5:
+            self.tech_reference_frames.popleft()
+
+    def _freeze_reference(self, now):
+        rows = [r for r in self.tech_reference_frames if now - r[0] <= 0.8]
+        self.tech_reference = {}
+        self.tech_reference_frames.clear()
+        if len(rows) < 5 or rows[-1][0] - rows[0][0] < 0.12:
+            return
+        scale = median(r[3] for r in rows)
+        if scale < 0.04:
+            return
+        def stable_point(points):
+            if len(points) < 5 or len(points) / len(rows) < 0.6:
+                return None
+            mid = tuple(median(p[i] for p in points) for i in (0, 1))
+            return mid if max(math.dist(p, mid) for p in points) <= 0.12 * scale else None
+        hip = stable_point([r[1] for r in rows])
+        ankle = stable_point([r[2] for r in rows if r[2] is not None])
+        heads = [r[4] for r in rows if r[4] is not None]
+        self.tech_reference = {"scale": scale, "hip": hip, "ankle": ankle,
+                               "head": median(heads) if len(heads) >= 5 and len(heads) / len(rows) >= 0.6
+                               and max(heads) - min(heads) <= 20 else None}
+
+    def _sample_checks(self, candidate, now):
+        _, _, _, hip, _, _, _, ankle = candidate
+        ref = self.tech_reference
+        scale, h0, a0, head0 = (ref.get(k) for k in ("scale", "hip", "ankle", "head"))
+        vals = {}
+        if scale is not None and a0 is not None and ankle is not None:
+            vals["Foot shift"] = 100 * math.dist(ankle, a0) / scale
+            if h0 is not None:
+                # Require absolute upward movement AND movement relative to ankle.
+                vals["Hip lift"] = 100 * max(0., min(h0[1] - hip[1],
+                    (h0[1] - a0[1]) - (hip[1] - ankle[1]))) / scale
+        low_phase = self.rise is not None and self.RETURN_DELTA < self.rise <= self.HEAD_LOW_RISE
+        if low_phase and head0 is not None:
+            align = self._head_alignment(candidate)
+            if align is not None:
+                vals["Head low angle"] = align
+                vals["Head delta"] = head0 - align
+        filtered = {}
+        for name, hist in self.check_history.items():
+            if name.startswith("Head") and not low_phase:
+                hist.clear()
+                continue
+            self.check_frames[name] += 1
+            if name not in vals:
+                hist.clear()
+                continue
+            self.check_valid[name] += 1
+            hist.append(vals[name])
+            if len(hist) == 3:
+                filtered[name] = median(hist)
+                self.check_values[name].append(filtered[name])
+        tests = {
+            "hip": "Hip lift" in filtered and filtered["Hip lift"] > self.HIP_LIFT_LIMIT,
+            "foot": "Foot shift" in filtered and filtered["Foot shift"] > self.FOOT_SHIFT_LIMIT,
+            "head": "Head low angle" in filtered and "Head delta" in filtered
+                    and filtered["Head low angle"] < self.HEAD_LOW_LIMIT
+                    and filtered["Head delta"] > self.HEAD_DELTA_LIMIT,
+        }
+        for key, violates in tests.items():
+            if not violates:
+                self.check_run[key] = None
+                continue
+            run = self.check_run[key]
+            if run is None or now - run[2] > 0.15:
+                run = (now, 1, now)
+            else:
+                run = (run[0], run[1] + 1, now)
+            self.check_run[key] = run
+            if now - run[0] >= self.TECH_CONFIRM_SEC and run[1] >= self.TECH_MIN_VIOLATIONS:
+                self.check_confirmed[key] = True
+
+    def _sample(self, candidate, workout_time):
         self.frames += 1
-        _, _, sh, hip, ear, length = candidate
+        _, _, sh, hip, ear, length, knee, ankle = candidate
         vals = {"Hip shift": 100 * math.dist(hip, self.hip_origin) / self.torso_length}
         if ear is not None and math.dist(ear, sh) >= 0.015:
             a = (ear[0] - sh[0], ear[1] - sh[1])
             b = (hip[0] - sh[0], hip[1] - sh[1])
             cosine = sum(x*y for x, y in zip(a, b)) / (math.hypot(*a) * length)
             vals["Align"] = math.degrees(math.acos(max(-1., min(1., cosine))))
+        if self.hip_angle is not None:
+            vals["Hip angle"] = self.hip_angle
+        if self.knee_angle is not None:
+            vals["Knee angle"] = self.knee_angle
         for name, hist in self.tech_history.items():
             if name not in vals:
                 hist.clear()
@@ -1435,6 +1564,7 @@ class Crunch(BaseExercise):
             hist.append(vals[name])
             if len(hist) == 3:
                 self.values[name].append(median(hist))
+        self._sample_checks(candidate, workout_time)
 
     def _finish(self, workout_time):
         self.stage = "down"
@@ -1445,19 +1575,40 @@ class Crunch(BaseExercise):
         self.counter += 1
         self.last_rep_max = self.peak
         self.last_rep_raw_max = self.raw_peak
-        self.last_posture = {name: {"value": (min(v) if name == "Align" else max(v)) if v else None,
+        self.last_posture = {name: {"value": (max(v) if name == "Hip shift" else min(v)) if v else None,
                                     "frames": self.frames, "valid": self.valid[name], "filtered": len(v)}
                              for name, v in self.values.items()}
         before = self.errors
-        if self.peak >= self.HEIGHT_DELTA:
+        if self.peak >= self.target_rise:
             self.correct_counter += 1
             self.status = "Rep counted - height OK"
+        elif self.rep_missing:
+            self.status = "Rep counted - height uncertain"
         else:
             self.log_error("crunch_not_high_enough", workout_time)
-            self.current_errors = ["Lift shoulders higher"]
-            self.status = "Rep counted - lift higher"
-        # Положение головы и таза пока только измеряется.
-        self._record_rep_quality(before, False)
+            self.current_errors = ["Lift torso toward knees"]
+            self.status = "Rep counted - lift torso higher"
+        for name, values in self.check_values.items():
+            self.last_posture[name] = {"value": (min(values) if name == "Head low angle" else max(values)) if values else None,
+                                       "frames": self.check_frames[name], "valid": self.check_valid[name],
+                                       "filtered": len(values)}
+        enough = {name: self._measurement_sufficient(self.last_posture[name], self.TECH_MIN_FILTERED,
+                                                     self.TECH_MIN_COVERAGE) for name in self.check_names}
+        for key, names, code, message in (
+                ("hip", ("Hip lift",), "crunch_hips_shift", "Keep hips down"),
+                ("foot", ("Foot shift",), "crunch_leg_position", "Keep feet still"),
+                ("head", ("Head low angle", "Head delta"), "crunch_head_alignment", "Avoid excessive neck flexion")):
+            if self.check_confirmed[key] and all(enough[n] for n in names):
+                self.log_error(code, workout_time)
+                self.current_errors.append(message)
+        height_known = self.peak >= self.target_rise or not self.rep_missing
+        self._record_rep_quality(before, height_known and all(enough.values()))
+        if self.current_errors and self.peak >= self.target_rise:
+            self.status = "Rep counted - correct technique"
+
+    @property
+    def target_rise(self):
+        return max(self.HEIGHT_DELTA, self.HEIGHT_TILT - self.baseline) if self.baseline is not None else self.HEIGHT_TILT
 
     def process(self, landmarks, workout_time, aspect_ratio=1.0):
         self.current_errors = []
@@ -1473,6 +1624,12 @@ class Crunch(BaseExercise):
         self.invalid_since = None
         self.last_time = workout_time
         self.raw_angle = candidate[1]
+        _, _, sh, hip, _, _, knee, ankle = candidate
+        self.hip_angle = (float(calculate_angle(sh, hip, knee))
+                          if knee is not None and math.dist(hip, knee) >= 0.025 else None)
+        self.knee_angle = (float(calculate_angle(hip, knee, ankle))
+                           if knee is not None and ankle is not None
+                           and min(math.dist(hip, knee), math.dist(knee, ankle)) >= 0.025 else None)
         self.history.append(self.raw_angle)
         angle = median(self.history)
         if len(self.history) < 3:
@@ -1480,7 +1637,7 @@ class Crunch(BaseExercise):
         if self.stage == "waiting":
             if abs(angle) > self.CALIBRATION_TILT:
                 self.calibration.clear()
-                self.status = "Lie down - keep shoulders low"
+                self.status = "Lie down with knees bent"
                 return angle
             self.calibration.append((workout_time, angle))
             while len(self.calibration) > 1 and self.calibration[1][0] <= workout_time - self.CALIBRATION_SEC:
@@ -1490,8 +1647,10 @@ class Crunch(BaseExercise):
             if (len(vals) >= 5 and workout_time - self.calibration[0][0] >= self.CALIBRATION_SEC
                     and max(vals) - min(vals) <= self.CALIBRATION_RANGE):
                 self.baseline = median(vals)
+                self.direction = 1 if sh[0] > hip[0] else -1
                 self.stage = "down"
-                self.status = "Ready - lift shoulders"
+                self.status = "Ready - lift torso"
+                self._remember_bottom(candidate, workout_time)
             return angle
         self.rise = angle - self.baseline
         if self.stage == "down":
@@ -1499,25 +1658,30 @@ class Crunch(BaseExercise):
                 self.pending += 1
                 if self.pending == 1:
                     self.rep_started = workout_time
+                    self.rep_missing = False
                     self.peak = self.rise
                     self.raw_peak = self.raw_angle - self.baseline
                     self.hip_origin = candidate[3]
                     self.torso_length = candidate[5]
+                    self._freeze_reference(workout_time)
                     self._clear_samples()
                 else:
                     self.peak = max(self.peak, self.rise)
                     self.raw_peak = max(self.raw_peak, self.raw_angle - self.baseline)
-                self._sample(candidate)
+                self._sample(candidate, workout_time)
                 if self.pending >= 2:
                     self.stage = "going_up"
                     self.pending = 0
             else:
                 self.pending = 0
-                self.status = "Ready - lift shoulders"
+                self.status = "Ready - lift torso"
+                if (abs(self.rise) <= self.RETURN_DELTA
+                        and abs(self.raw_angle - self.baseline) <= self.RETURN_DELTA):
+                    self._remember_bottom(candidate, workout_time)
         elif self.stage == "going_up":
             self.peak = max(self.peak, self.rise)
             self.raw_peak = max(self.raw_peak, self.raw_angle - self.baseline)
-            self._sample(candidate)
+            self._sample(candidate, workout_time)
             if self.rise <= self.RETURN_DELTA:
                 self.pending += 1
                 if self.pending >= 2:
@@ -1525,8 +1689,8 @@ class Crunch(BaseExercise):
             else:
                 self.pending = 0
         if self.stage == "going_up":
-            self.status = ("Height OK - lower shoulders" if self.peak >= self.HEIGHT_DELTA
-                           else "Lift shoulders - target +20 deg")
+            self.status = ("Height OK - lower torso" if self.peak >= self.target_rise
+                           else f"Lift torso - target rise {self.target_rise:.0f} deg")
         return angle
 
 

@@ -213,92 +213,6 @@ def print_posture(exercise):
         print(f"[Ошибка корпуса] {code}: {name}={value:.1f}°", flush=True)
 
 
-# Временная диагностика только обычной планки. Не изменяет exercise.
-plank_debug = {"last": -1.0, "key": None, "refs": {}, "samples": {}}
-
-
-def print_plank_debug(exercise, landmarks, now, aspect, debug):
-    import math
-    from statistics import median
-    from utils import calculate_angle
-
-    def fmt(value, suffix="", signed=False):
-        return "N/A" if value is None else format(value, "+.1f" if signed else ".1f") + suffix
-
-    readings = {}
-    if landmarks is not None:
-        for side, indices in exercise.SIDES.items():
-            points = [exercise._point(landmarks, i, aspect) for i in indices]
-            ear, sh, el, wr, hip, knee, ankle = points
-            d = dict(hip=None, floor=None, shoulder=None, knee=None, elbow=None, why=[])
-            readings[side] = d
-            names = ("shoulder", "elbow", "wrist", "hip", "knee", "ankle")
-            missing = [name for name, p in zip(names, points[1:]) if p is None]
-            if missing:
-                d["why"].append("missing:" + ",".join(missing))
-            if all(p is not None for p in (sh, hip, ankle)):
-                length = math.dist(sh, ankle)
-                if length >= 0.10:
-                    dx, dy = ankle[0]-sh[0], ankle[1]-sh[1]
-                    d["hip"] = exercise._signed_offset(sh, ankle, hip)
-                    if abs(dx) < 0.75 * length:
-                        d["why"].append("body_direction")
-                    along = ((hip[0]-sh[0])*dx + (hip[1]-sh[1])*dy) / length**2
-                    if not 0.2 <= along <= 0.8:
-                        d["why"].append("hip_projection")
-                    if el is not None:
-                        support_length = math.dist(el, ankle)
-                        # Floor: приближенная линия локоть--голеностоп, не реальный пол.
-                        if support_length >= 0.50 * length and abs(el[1]-ankle[1]) <= 0.25 * length:
-                            ho = exercise._signed_offset(el, ankle, hip)
-                            so = exercise._signed_offset(el, ankle, sh)
-                            if ho is not None and so is not None:
-                                d["floor"] = -ho * support_length / length
-                                d["shoulder"] = -so * support_length / length
-                        if el[1]-sh[1] < 0.10*length:
-                            d["why"].append("shoulder_low")
-                        if abs(el[0]-sh[0]) > 0.35*length:
-                            d["why"].append("elbow_shift")
-                        if wr is not None and abs(wr[1]-el[1]) > 0.12*length:
-                            d["why"].append("forearm_tilt")
-                else:
-                    d["why"].append("body_too_short")
-            if all(p is not None for p in (hip, knee, ankle)) and min(math.dist(hip, knee), math.dist(knee, ankle)) >= 0.025:
-                d["knee"] = float(calculate_angle(hip, knee, ankle))
-                if d["knee"] < 145:
-                    d["why"].append("knee_bent")
-            if all(p is not None for p in (sh, el, wr)) and min(math.dist(sh, el), math.dist(el, wr)) >= 0.025:
-                d["elbow"] = float(calculate_angle(sh, el, wr))
-                if not 50 <= d["elbow"] <= 135:
-                    d["why"].append("elbow_angle")
-            if not missing and min(math.dist(sh, hip), math.dist(hip, knee), math.dist(knee, ankle), math.dist(sh, el), math.dist(el, wr)) < 0.025:
-                d["why"].append("short_segment")
-            if d["hip"] is None and not d["why"]:
-                d["why"].append("offset_unavailable")
-
-    key = (exercise.stage, exercise.side, exercise.status)
-    elapsed = now-debug["last"]
-    if elapsed < 0.5 and (key == debug["key"] or elapsed < 0.15):
-        return
-    debug["last"], debug["key"] = now, key
-    pending = exercise.pending.get("plank_hips_sagging")
-    pending_text = "-" if pending is None else f"{int(pending[0])}/{now-pending[1]:.2f}s/{pending[2]}fr"
-    prefix = (f"[Планка] t={now:.2f} stage={exercise.stage} side={exercise.side} "
-              f"Hip={fmt(exercise.hip_offset, '%', True)} Head={fmt(exercise.head_align)} "
-              f"Sag={int(exercise.active['plank_hips_sagging'])} Pending={pending_text} "
-              f"Low={int(exercise.low_sag)} Rel={int(exercise.relative_sag)} "
-              f"total={exercise.hold_seconds:.2f} status={exercise.status}")
-    parts = []
-    for side, d in readings.items():
-        ref = exercise.floor_reference if side == exercise.side else None
-        drop = ref-d["floor"] if ref is not None and d["floor"] is not None else None
-        parts.append(f"{side}: RawHip={fmt(d['hip'], '%', True)} Floor={fmt(d['floor'], '%', True)} "
-                     f"Shoulder={fmt(d['shoulder'], '%', True)} Ref={fmt(ref, '%')} Drop={fmt(drop, 'pp', True)} "
-                     f"Knee={fmt(d['knee'])} Elbow={fmt(d['elbow'])} "
-                     f"Gate={','.join(d['why']) or 'OK'}")
-    print(prefix + " | " + (" | ".join(parts) if parts else "No pose landmarks"), flush=True)
-
-
 with PoseLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
         success, frame = cap.read()
@@ -355,8 +269,6 @@ with PoseLandmarker.create_from_options(options) as landmarker:
             elif isinstance(exercise, Plank):
                 exercise.tracking_missing(time.monotonic() - training_start_time)
                 smoothed_landmarks.clear()
-                print_plank_debug(exercise, None, time.monotonic() - training_start_time,
-                                  frame.shape[1] / frame.shape[0], plank_debug)
                 cv2.putText(frame, exercise.status, (10, 110),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
             elif isinstance(exercise, SidePlank):
@@ -550,13 +462,15 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 tilt = "N/A" if angle is None else f"{angle:.1f}"
                 rise = "N/A" if exercise.rise is None else f"{exercise.rise:+.1f}"
                 base = "N/A" if exercise.baseline is None else f"{exercise.baseline:.1f}"
+                hip_angle = "N/A" if exercise.hip_angle is None else f"{exercise.hip_angle:.1f}"
+                knee_angle = "N/A" if exercise.knee_angle is None else f"{exercise.knee_angle:.1f}"
                 for y, text in ((110, f"Torso tilt: {tilt} | Rise: {rise}"),
                                 (145, f"Stage: {exercise.stage} | Base: {base}"),
-                                (180, f"Side: {exercise.side or '-'}"), (215, exercise.status)):
+                                (180, f"Hip: {hip_angle} | Knee: {knee_angle}"), (215, exercise.status)):
                     cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                 if exercise.stage != crunch_last_stage or current_workout_time - crunch_last_debug >= 2.0:
                     print(f"[Пресс] t={current_workout_time:.1f} stage={exercise.stage} side={exercise.side} "
-                          f"tilt={tilt} rise={rise} base={base} status={exercise.status}", flush=True)
+                          f"tilt={tilt} rise={rise} base={base} hip={hip_angle} knee={knee_angle} target={exercise.target_rise:.1f} status={exercise.status}", flush=True)
                     crunch_last_stage = exercise.stage
                     crunch_last_debug = current_workout_time
                 if exercise.stage != "down":
@@ -567,18 +481,17 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                     crunch_warnings = list(exercise.current_errors)
                     crunch_warning_until = time.monotonic() + 2.0
                     for name, stats in exercise.last_posture.items():
-                        unit = "%" if name == "Hip shift" else "°"
+                        unit = "%" if name in ("Hip shift", "Hip lift", "Foot shift") else "°"
                         value = "N/A" if stats["value"] is None else f"{stats['value']:.1f}{unit}"
                         print(f"[Техника, повторение {exercise.counter}] {name}={value} "
                               f"({stats['valid']}/{stats['frames']} кадров; фильтр: {stats['filtered']})", flush=True)
                     print(f"Повторение {exercise.counter}: максимальный подъем корпуса {exercise.last_rep_max:.1f}° "
-                          f"(raw {exercise.last_rep_raw_max:.1f}°), порог {exercise.HEIGHT_DELTA:g}°, "
+                          f"(raw {exercise.last_rep_raw_max:.1f}°), порог {exercise.target_rise:.1f}°, "
                           f"высота ОК: {exercise.correct_counter}, ошибок: {exercise.errors}; "
                           f"оценка: {REP_QUALITY_LABELS[exercise.last_rep_quality]}", flush=True)
             elif isinstance(exercise, Plank):
                 h, w = frame.shape[:2]
                 angle = exercise.process(raw_landmarks, current_workout_time, aspect_ratio=w / h)
-                print_plank_debug(exercise, raw_landmarks, current_workout_time, w / h, plank_debug)
                 hip = "N/A" if exercise.hip_offset is None else f"{exercise.hip_offset:+.1f}%"
                 head = "N/A" if exercise.head_align is None else f"{exercise.head_align:.1f}"
                 for y, text in ((110, f"Hip offset: {hip} | Head: {head}"),
@@ -780,7 +693,9 @@ if isinstance(exercise, Crunch):
     print(f"Повторений с достаточной высотой: {exercise.correct_counter}")
     if exercise.last_rep_max is not None:
         print(f"Максимальный подъем корпуса последнего повторения: {exercise.last_rep_max:.1f}°")
-    print("Положение головы и смещение таза: пока только измерения")
+    print(f"Ошибок положения головы: {exercise.error_stats.get('crunch_head_alignment', {}).get('count', 0)}")
+    print(f"Ошибок подъема таза: {exercise.error_stats.get('crunch_hips_shift', {}).get('count', 0)}")
+    print(f"Ошибок смещения стоп: {exercise.error_stats.get('crunch_leg_position', {}).get('count', 0)}")
 if isinstance(exercise, (Squat, PushUp, Lunge, GluteBridge, Crunch, ReverseLunge)):
     print(f"Повторений без зарегистрированных ошибок: {exercise.correct_reps}")
     print(f"Повторений с ошибками: {exercise.incorrect_reps}")
