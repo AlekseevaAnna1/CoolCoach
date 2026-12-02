@@ -1324,241 +1324,1008 @@ class GluteBridge(BaseExercise):
         return angle
 
 class Crunch(BaseExercise):
+    """Скручивания лежа, камера сбоку. Пороги экспериментальные."""
+    HEIGHT_DELTA = 20.0
+    START_DELTA = 7.0
+    RETURN_DELTA = 5.0
+    CALIBRATION_TILT = 18.0
+    CALIBRATION_SEC = 0.30
+    CALIBRATION_RANGE = 5.0
+    MIN_VISIBILITY = 0.45
+    LOSS_GRACE = 0.65
+    MIN_REP_SEC = 0.25
+    SIDES = {"left": (7, 11, 23), "right": (8, 12, 24)}
+
     def __init__(self):
         super().__init__()
-        self.wrong_depth_start_time = None
-        self.high_angle_reached = False
-        self.error_just_counted = False
+        self.correct_counter = 0
+        self.last_rep_max = None
+        self.last_rep_raw_max = None
+        self.last_posture = {}
+        self.tracking_lost()
 
-    def process(self, landmarks, workout_time):
-        r_sh = [landmarks[12].x, landmarks[12].y]
-        r_hip = [landmarks[24].x, landmarks[24].y]
-        r_knee = [landmarks[26].x, landmarks[26].y]
-        l_sh = [landmarks[11].x, landmarks[11].y]
-        l_hip = [landmarks[23].x, landmarks[23].y]
-        l_knee = [landmarks[25].x, landmarks[25].y]
+    def reset(self):
+        self.__init__()
 
-        angle_r = calculate_angle(r_sh, r_hip, r_knee)
-        angle_l = calculate_angle(l_sh, l_hip, l_knee)
-        avg_angle = (angle_r + angle_l) / 2
-
+    def tracking_lost(self):
+        self.stage = "waiting"
+        self.side = None
+        self.status = "Lie down - keep shoulders low"
+        self.baseline = None
+        self.raw_angle = None
+        self.rise = None
+        self.history = deque(maxlen=3)
+        self.calibration = deque()
+        self.pending = 0
+        self.invalid_since = None
+        self.last_time = None
+        self.rep_started = None
+        self.peak = None
+        self.raw_peak = None
+        self.hip_origin = None
+        self.torso_length = None
         self.current_errors = []
-        current_time = time.time()
+        self._clear_samples()
 
-        if avg_angle > 130 and self.stage == "down":
-            self.stage = "going_up"
-            self.wrong_depth_start_time = None
-            self.high_angle_reached = False
-            self.error_just_counted = False
+    def _clear_samples(self):
+        self.frames = 0
+        self.valid = {"Align": 0, "Hip shift": 0}
+        self.values = {name: [] for name in self.valid}
+        self.tech_history = {name: deque(maxlen=3) for name in self.valid}
 
-        if avg_angle > 145:
-            self.high_angle_reached = True
-
-        if avg_angle < 125 and self.stage in ["up", "going_up"]:
-            self.stage = "down"
-            self.counter += 1
-            if not self.high_angle_reached:
-                self.current_errors.append("Поднимите корпус выше")
-                if not self.error_just_counted:
-                    self.log_error("crunch_not_high_enough", workout_time)
-                    self.error_just_counted = True
-            self.wrong_depth_start_time = None
-
-        error_happened = False
-        if 125 < avg_angle < 140 and self.stage in ["going_up", "up"]:
-            if self.wrong_depth_start_time is None:
-                self.wrong_depth_start_time = current_time
-            elif current_time - self.wrong_depth_start_time > 1.5:
-                if "Поднимите корпус выше" not in self.current_errors:
-                    self.current_errors.append("Поднимите корпус выше")
-                    if not self.error_just_counted:
-                        self.log_error("crunch_stuck_mid", workout_time)
-                        self.error_just_counted = True
-                        error_happened = True
+    def tracking_missing(self, workout_time, reason="Pose missing"):
+        self.current_errors = []
+        self.raw_angle = self.rise = None
+        self.history.clear()
+        self.calibration.clear()
+        self.pending = 0
+        for hist in self.tech_history.values():
+            hist.clear()
+        if self.stage == "going_up":
+            self.frames += 1
+        if self.invalid_since is None:
+            self.invalid_since = workout_time
+        if (workout_time - self.invalid_since >= self.LOSS_GRACE or
+                (self.last_time is not None and workout_time - self.last_time >= self.LOSS_GRACE)):
+            self.tracking_lost()
+            self.invalid_since = workout_time
+            self.status = reason + " - recalibrate"
         else:
-            self.wrong_depth_start_time = None
+            self.status = reason + " - paused"
 
-        if not self.current_errors and not error_happened:
-            self.error_just_counted = False
+    @classmethod
+    def _point(cls, landmarks, index, aspect):
+        if index >= len(landmarks):
+            return None
+        p = landmarks[index]
+        if p is None or not (math.isfinite(p.x) and math.isfinite(p.y)
+                and 0 <= p.x <= 1 and 0 <= p.y <= 1
+                and (getattr(p, "visibility", 0) or 0) >= cls.MIN_VISIBILITY):
+            return None
+        return (p.x * aspect, p.y)
 
-        return avg_angle
+    def _candidates(self, landmarks, aspect):
+        options = {}
+        for side, (e, s, h) in self.SIDES.items():
+            sh, hip = (self._point(landmarks, i, aspect) for i in (s, h))
+            if sh is None or hip is None:
+                continue
+            length = math.dist(sh, hip)
+            if length < 0.04:
+                continue
+            tilt = math.degrees(math.atan2(hip[1] - sh[1], abs(hip[0] - sh[0])))
+            options[side] = (min(landmarks[s].visibility, landmarks[h].visibility),
+                             tilt, sh, hip, self._point(landmarks, e, aspect), length)
+        return options
+
+    def _sample(self, candidate):
+        self.frames += 1
+        _, _, sh, hip, ear, length = candidate
+        vals = {"Hip shift": 100 * math.dist(hip, self.hip_origin) / self.torso_length}
+        if ear is not None and math.dist(ear, sh) >= 0.015:
+            a = (ear[0] - sh[0], ear[1] - sh[1])
+            b = (hip[0] - sh[0], hip[1] - sh[1])
+            cosine = sum(x*y for x, y in zip(a, b)) / (math.hypot(*a) * length)
+            vals["Align"] = math.degrees(math.acos(max(-1., min(1., cosine))))
+        for name, hist in self.tech_history.items():
+            if name not in vals:
+                hist.clear()
+                continue
+            self.valid[name] += 1
+            hist.append(vals[name])
+            if len(hist) == 3:
+                self.values[name].append(median(hist))
+
+    def _finish(self, workout_time):
+        self.stage = "down"
+        self.pending = 0
+        if workout_time - self.rep_started < self.MIN_REP_SEC:
+            self.status = "Movement too short - ignored"
+            return
+        self.counter += 1
+        self.last_rep_max = self.peak
+        self.last_rep_raw_max = self.raw_peak
+        self.last_posture = {name: {"value": (min(v) if name == "Align" else max(v)) if v else None,
+                                    "frames": self.frames, "valid": self.valid[name], "filtered": len(v)}
+                             for name, v in self.values.items()}
+        before = self.errors
+        if self.peak >= self.HEIGHT_DELTA:
+            self.correct_counter += 1
+            self.status = "Rep counted - height OK"
+        else:
+            self.log_error("crunch_not_high_enough", workout_time)
+            self.current_errors = ["Lift shoulders higher"]
+            self.status = "Rep counted - lift higher"
+        # Положение головы и таза пока только измеряется.
+        self._record_rep_quality(before, False)
+
+    def process(self, landmarks, workout_time, aspect_ratio=1.0):
+        self.current_errors = []
+        if self.last_time is not None and workout_time - self.last_time >= self.LOSS_GRACE:
+            self.tracking_lost()
+        options = self._candidates(landmarks, aspect_ratio)
+        if self.side is None and options:
+            self.side = max(options, key=lambda s: options[s][0])
+        if self.side not in options:
+            self.tracking_missing(workout_time, "Body not reliable")
+            return None
+        candidate = options[self.side]
+        self.invalid_since = None
+        self.last_time = workout_time
+        self.raw_angle = candidate[1]
+        self.history.append(self.raw_angle)
+        angle = median(self.history)
+        if len(self.history) < 3:
+            return angle
+        if self.stage == "waiting":
+            if abs(angle) > self.CALIBRATION_TILT:
+                self.calibration.clear()
+                self.status = "Lie down - keep shoulders low"
+                return angle
+            self.calibration.append((workout_time, angle))
+            while len(self.calibration) > 1 and self.calibration[1][0] <= workout_time - self.CALIBRATION_SEC:
+                self.calibration.popleft()
+            vals = [a for _, a in self.calibration]
+            self.status = "Calibrating bottom - hold still"
+            if (len(vals) >= 5 and workout_time - self.calibration[0][0] >= self.CALIBRATION_SEC
+                    and max(vals) - min(vals) <= self.CALIBRATION_RANGE):
+                self.baseline = median(vals)
+                self.stage = "down"
+                self.status = "Ready - lift shoulders"
+            return angle
+        self.rise = angle - self.baseline
+        if self.stage == "down":
+            if self.rise >= self.START_DELTA:
+                self.pending += 1
+                if self.pending == 1:
+                    self.rep_started = workout_time
+                    self.peak = self.rise
+                    self.raw_peak = self.raw_angle - self.baseline
+                    self.hip_origin = candidate[3]
+                    self.torso_length = candidate[5]
+                    self._clear_samples()
+                else:
+                    self.peak = max(self.peak, self.rise)
+                    self.raw_peak = max(self.raw_peak, self.raw_angle - self.baseline)
+                self._sample(candidate)
+                if self.pending >= 2:
+                    self.stage = "going_up"
+                    self.pending = 0
+            else:
+                self.pending = 0
+                self.status = "Ready - lift shoulders"
+        elif self.stage == "going_up":
+            self.peak = max(self.peak, self.rise)
+            self.raw_peak = max(self.raw_peak, self.raw_angle - self.baseline)
+            self._sample(candidate)
+            if self.rise <= self.RETURN_DELTA:
+                self.pending += 1
+                if self.pending >= 2:
+                    self._finish(workout_time)
+            else:
+                self.pending = 0
+        if self.stage == "going_up":
+            self.status = ("Height OK - lower shoulders" if self.peak >= self.HEIGHT_DELTA
+                           else "Lift shoulders - target +20 deg")
+        return angle
+
 
 class Plank(BaseExercise):
+    """Планка на предплечьях, вид сбоку. Время и эпизоды ошибок раздельно."""
+    MIN_VISIBILITY = 0.45
+    HIP_SAG_LIMIT = 12.0
+    SAG_LOW_HIP_MIN = 8.0
+    SAG_FLOOR_LIMIT = 5.0
+    SAG_REL_HIP_MIN = 6.0
+    SAG_REL_DROP_MIN = 4.0
+    SAG_REL_FRACTION = 0.40
+    HIP_HIGH_LIMIT = -10.0
+    HEAD_ALIGN_LIMIT = 140.0
+    MAX_GAP = 0.35
+    LOSS_GRACE = 0.65
+    CONFIRM_SEC = 0.35
+    ENTRY_CONFIRM_SEC = 1.0
+    SIDES = {"left": (7, 11, 13, 15, 23, 25, 27),
+             "right": (8, 12, 14, 16, 24, 26, 28)}
+    LABELS = {"plank_hips_sagging": "Raise hips", "plank_hips_too_high": "Lower hips",
+              "head_down": "Keep head neutral"}
+
     def __init__(self):
         super().__init__()
-        self.hold_start_time = None
-        self.hold_seconds = 0
-        self.was_in_position = False
-        self.error_just_counted = False
+        self.hold_seconds = 0.0
+        self.good_seconds = 0.0
+        self.bad_seconds = 0.0
+        self.unassessed_seconds = 0.0
+        self.longest_hold = self.current_hold = 0.0
+        self.stage = "waiting"
+        self.status = "Get into forearm plank"
+        self.side = None
+        self.hip_offset = self.head_align = self.body_angle = None
+        self.last_time = self.last_quality = self.pose_since = self.invalid_since = None
+        self.pose_frames = 0
+        self.hip_history = deque(maxlen=3)
+        self.head_history = deque(maxlen=3)
+        self.floor_history = deque(maxlen=3)
+        self.floor_clearance = self.floor_reference = self.floor_drop = None
+        self.low_sag = self.relative_sag = False
+        self.floor_samples = []
+        self.active = {code: False for code in self.LABELS}
+        self.pending = {}
+        self.events = []
 
-    def process(self, landmarks, workout_time):
-        r_sh = [landmarks[12].x, landmarks[12].y]
-        r_hip = [landmarks[24].x, landmarks[24].y]
-        r_ankle = [landmarks[28].x, landmarks[28].y]
-        l_sh = [landmarks[11].x, landmarks[11].y]
-        l_hip = [landmarks[23].x, landmarks[23].y]
-        l_ankle = [landmarks[27].x, landmarks[27].y]
-        nose = [landmarks[0].x, landmarks[0].y]
+    def reset(self):
+        self.__init__()
 
-        angle_r = calculate_angle(r_sh, r_hip, r_ankle)
-        angle_l = calculate_angle(l_sh, l_hip, l_ankle)
-        avg_angle = (angle_r + angle_l) / 2
+    @classmethod
+    def _point(cls, landmarks, index, aspect):
+        p = landmarks[index] if index < len(landmarks) else None
+        if p is None or not (math.isfinite(p.x) and math.isfinite(p.y)
+                and 0 <= p.x <= 1 and 0 <= p.y <= 1
+                and (getattr(p, "visibility", 0) or 0) >= cls.MIN_VISIBILITY):
+            return None
+        return (p.x * aspect, p.y)
 
+    @staticmethod
+    def _signed_offset(a, b, p):
+        dx, dy = b[0]-a[0], b[1]-a[1]
+        length = math.hypot(dx, dy)
+        if length < 0.03 or abs(dx) < 0.5 * length:
+            return None
+        return 100 * (dx*(p[1]-a[1])-dy*(p[0]-a[0])) * (1 if dx > 0 else -1) / length**2
+
+    def _measure(self, landmarks, aspect):
+        options = {}
+        for side, indices in self.SIDES.items():
+            ear, sh, el, wr, hip, knee, ankle = [self._point(landmarks, i, aspect) for i in indices]
+            if any(p is None for p in (sh, el, wr, hip, knee, ankle)):
+                continue
+            length = math.dist(sh, ankle)
+            if length < 0.10 or min(math.dist(sh, hip), math.dist(hip, knee), math.dist(knee, ankle),
+                                    math.dist(sh, el), math.dist(el, wr)) < 0.025:
+                continue
+            dx, dy = ankle[0]-sh[0], ankle[1]-sh[1]
+            if abs(dx) < 0.75 * length:
+                continue
+            # Опора на предплечье и выпрямленные ноги. Не измеряем контакт с полом.
+            elbow_angle = float(calculate_angle(sh, el, wr))
+            knee_angle = float(calculate_angle(hip, knee, ankle))
+            along = ((hip[0]-sh[0])*dx + (hip[1]-sh[1])*dy) / length**2
+            if not (0.2 <= along <= 0.8 and knee_angle >= 145 and 50 <= elbow_angle <= 135
+                    and el[1]-sh[1] >= 0.10*length and abs(el[0]-sh[0]) <= 0.35*length
+                    and abs(wr[1]-el[1]) <= 0.12*length):
+                continue
+            offset = self._signed_offset(sh, ankle, hip)
+            if offset is None:
+                continue
+            head = None
+            if ear is not None and math.dist(ear, sh) >= 0.015:
+                direction = self._signed_offset(sh, hip, ear)
+                align = float(calculate_angle(ear, sh, hip))
+                if direction is not None and math.isfinite(align):
+                    # Ошибка head_down: только опускание головы, не подъем.
+                    head = (align, direction > 0)
+            angle = float(calculate_angle(sh, hip, ankle))
+            score = min(landmarks[i].visibility for i in indices[1:])
+            # Нормированная высота таза над условной линией локоть--голеностоп.
+            support_length = math.dist(el, ankle)
+            floor = None
+            if support_length >= 0.50 * length and abs(el[1]-ankle[1]) <= 0.25 * length:
+                ho = self._signed_offset(el, ankle, hip)
+                if ho is not None:
+                    floor = -ho * support_length / length
+            options[side] = (score, angle, offset, head, floor)
+        if not options:
+            return None
+        side = self.side if self.side in options else max(options, key=lambda s: options[s][0])
+        return side, options[side][1:]
+
+    def _clear_measurements(self):
+        self.hip_history.clear()
+        self.head_history.clear()
+        self.floor_history.clear()
+        self.floor_clearance = self.floor_reference = self.floor_drop = None
+        self.floor_samples.clear()
+        self.low_sag = self.relative_sag = False
+        self.pending.clear()
+        self.hip_offset = self.head_align = self.body_angle = None
+        self.last_quality = None
+
+    def tracking_missing(self, workout_time, reason="Pose missing"):
+        self.events = []
         self.current_errors = []
-        current_time = time.time()
+        if self.invalid_since is None:
+            self.invalid_since = workout_time
+        self.last_time = self.pose_since = None
+        self.pose_frames = 0
+        self.current_hold = 0.0
+        self._clear_measurements()
+        if workout_time - self.invalid_since >= self.LOSS_GRACE:
+            self.active = {code: False for code in self.LABELS}
+            self.side = None
+        self.stage = "waiting"
+        self.status = reason + " - timer paused"
 
-        in_position = 160 < avg_angle < 195
+    def _check_sag(self, now):
+        """Дополнительные признаки провисания; не изменяют проверку опоры."""
+        h, f = self.hip_offset, self.floor_clearance
+        # Эталон фиксируется только в устойчивой почти прямой позе, не при поднятом тазе.
+        if self.floor_reference is None:
+            if h is not None and f is not None and -5 <= h <= 3 and f >= 8:
+                if self.floor_samples and now-self.floor_samples[-1][0] > self.MAX_GAP:
+                    self.floor_samples.clear()
+                self.floor_samples.append((now, f))
+                values = [v for _, v in self.floor_samples]
+                if max(values)-min(values) > 3.0:
+                    self.floor_samples[:] = [(now, f)]
+                elif len(values) >= 5 and now-self.floor_samples[0][0] >= 0.45:
+                    self.floor_reference = median(values)
+                    self.floor_samples.clear()
+            else:
+                self.floor_samples.clear()
+        ref = self.floor_reference
+        self.floor_drop = ref-f if ref is not None and f is not None else None
+        self.low_sag = (h is not None and f is not None and h >= self.SAG_LOW_HIP_MIN
+                        and f <= self.SAG_FLOOR_LIMIT)
+        self.relative_sag = (h is not None and self.floor_drop is not None
+                             and h >= self.SAG_REL_HIP_MIN
+                             and self.floor_drop >= max(self.SAG_REL_DROP_MIN, ref*self.SAG_REL_FRACTION))
+        return None if h is None else (h > self.HIP_SAG_LIMIT or self.low_sag or self.relative_sag)
 
-        if in_position:
-            if self.hold_start_time is None:
-                self.hold_start_time = current_time
-            self.hold_seconds = current_time - self.hold_start_time
-            self.counter = int(self.hold_seconds)
-            self.was_in_position = True
-            self.error_just_counted = False
+    def _check(self, code, violation, now):
+        # Каждое нарушение: один эпизод до подтвержденного исправления.
+        if violation is None:
+            self.pending.pop(code, None)
+            return None
+        if violation == self.active[code]:
+            self.pending.pop(code, None)
+            return violation
+        old = self.pending.get(code)
+        if old is None or old[0] != violation:
+            self.pending[code] = (violation, now, 1)
+            return None
+        target, since, frames = old
+        frames += 1
+        self.pending[code] = (target, since, frames)
+        if frames >= 3 and now - since >= self.CONFIRM_SEC - 1e-9:
+            self.active[code] = target
+            self.pending.pop(code, None)
+            if target:
+                self.log_error(code, now)
+                self.events.append(code)
+            return target
+        return None
+
+    def process(self, landmarks, workout_time, aspect_ratio=1.0):
+        self.events = []
+        self.current_errors = []
+        if self.last_time is not None and (workout_time - self.last_time > self.MAX_GAP
+                                           or workout_time < self.last_time):
+            if self.invalid_since is None:
+                self.invalid_since = self.last_time
+            self.tracking_missing(workout_time, "Frame gap")
+        measured = self._measure(landmarks, aspect_ratio)
+        if measured is None:
+            self.tracking_missing(workout_time, "Get into forearm plank / check visibility")
+            return None
+        if self.invalid_since is not None and workout_time - self.invalid_since >= self.LOSS_GRACE:
+            self.active = {code: False for code in self.LABELS}
+        self.invalid_since = None
+        side, (angle, offset, head, floor) = measured
+        if side != self.side:
+            self._clear_measurements()
+            self.last_time = None
+            self.pose_since = None
+            self.pose_frames = 0
+            self.current_hold = 0.0
+            self.side = side
+        self.body_angle = angle
+        if floor is None:
+            self.floor_history.clear()
+            self.floor_clearance = None
         else:
-            self.hold_start_time = None
-            if self.was_in_position:
-                if avg_angle <= 160:
-                    self.current_errors.append("Держите тело прямым")
-                    self.log_error("plank_hips_sagging", workout_time)
-                elif avg_angle >= 195:
-                    self.current_errors.append("Опустите таз")
-                    self.log_error("plank_hips_too_high", workout_time)
-                self.was_in_position = False
+            self.floor_history.append(floor)
+            self.floor_clearance = median(self.floor_history) if len(self.floor_history) == 3 else None
+        self.hip_history.append(offset)
+        self.hip_offset = median(self.hip_history) if len(self.hip_history) == 3 else None
+        if head is None:
+            self.head_history.clear()
+            self.head_align = None
+        else:
+            self.head_history.append(head)
+            self.head_align = median(v[0] for v in self.head_history) if len(self.head_history) == 3 else None
+        if self.pose_since is None:
+            self.pose_since = workout_time
+        self.pose_frames += 1
+        if self.pose_frames < 3 or workout_time - self.pose_since < self.ENTRY_CONFIRM_SEC - 1e-9:
+            self.stage = "waiting"
+            self.status = "Hold position - calibrating"
+            self.last_time = workout_time
+            return angle
+        hip_ready = self.hip_offset is not None
+        head_ready = self.head_align is not None
+        tests = {
+            "plank_hips_sagging": self._check_sag(workout_time),
+            "plank_hips_too_high": self.hip_offset < self.HIP_HIGH_LIMIT if hip_ready else None,
+            "head_down": (self.head_align < self.HEAD_ALIGN_LIMIT and
+                          sum(v[1] for v in self.head_history) >= 2) if head_ready else None,
+        }
+        states = {code: self._check(code, violation, workout_time) for code, violation in tests.items()}
+        self.current_errors = [self.LABELS[c] for c, state in states.items() if state is True]
+        quality = "bad" if any(v is True for v in states.values()) else (
+            "good" if all(v is False for v in states.values()) else "unassessed")
+        # Интервал учитывается только между двумя подтвержденными кадрами позы.
+        # На границах качества используем N/A, не приписываем весь интервал ошибке.
+        if self.stage == "holding" and self.last_time is not None and self.last_quality is not None:
+            dt = workout_time - self.last_time
+            if 0 <= dt <= self.MAX_GAP:
+                bucket = quality if quality == self.last_quality else "unassessed"
+                self.hold_seconds += dt
+                self.current_hold += dt
+                self.longest_hold = max(self.longest_hold, self.current_hold)
+                name = {"good": "good_seconds", "bad": "bad_seconds", "unassessed": "unassessed_seconds"}[bucket]
+                setattr(self, name, getattr(self, name) + dt)
+                self.counter = int(self.hold_seconds + 1e-9)
+        self.stage = "holding"
+        self.last_time, self.last_quality = workout_time, quality
+        self.status = {"good": "Hold - technique OK", "bad": "Correct position",
+                       "unassessed": "Hold - checking technique"}[quality]
+        return angle
 
-        error_happened = False
-        if nose[1] > r_sh[1] + 0.05:
-            self.current_errors.append("Поднимите голову")
-            if not self.error_just_counted:
-                self.log_error("head_down", workout_time)
-                self.error_just_counted = True
-                error_happened = True
-
-        if not self.current_errors and not error_happened:
-            self.error_just_counted = False
-
-        return avg_angle
 
 class SidePlank(BaseExercise):
+    """Боковая планка на предплечье, камера перед грудью. Время по опорным сторонам."""
+    MIN_VISIBILITY = 0.45
+    HIP_SAG_LIMIT = 7.0
+    HIP_HIGH_LIMIT = -8.0
+    # Дополнительная оценка низкого таза по линии опорный локоть — голеностоп.
+    FLOOR_CLEARANCE_LIMIT = 3.5  # % длины плечо — голеностоп
+    MIN_SHOULDER_CLEARANCE = 8.0
+    FLOOR_RELATIVE_LIMIT = 0.30
+    # Индивидуальная высота: только устойчивые кадры почти прямого тела.
+    REF_MIN_CLEARANCE = 7.0
+    REF_MAX_HIP_OFFSET = 4.5
+    REF_CONFIRM_SEC = 0.45
+    REF_MAX_SPREAD = 1.5
+    RELATIVE_DROP_MIN = 3.0  # процентных пункта длины тела
+    RELATIVE_DROP_FRACTION = 0.35
+    RELATIVE_SAG_MIN_OFFSET = 2.5
+    HEAD_ALIGN_LIMIT = 145.0
+    ELBOW_SHIFT_LIMIT = 10.0
+    MAX_GAP = 0.35
+    LOSS_GRACE = 0.65
+    CONFIRM_SEC = 0.35
+    ENTRY_CONFIRM_SEC = 1.0
+    # main.py отражает кадр до MediaPipe: возвращаем физическую сторону человека.
+    SIDES = {"left": (8, 12, 14, 16, 24, 26, 28),
+             "right": (7, 11, 13, 15, 23, 25, 27)}
+    LABELS = {"sideplank_hips_sagging": "Raise hips", "sideplank_hips_too_high": "Lower hips",
+              "sideplank_head_alignment": "Keep head aligned",
+              "sideplank_elbow_position": "Elbow under shoulder"}
+
     def __init__(self):
         super().__init__()
-        self.hold_start_time = None
-        self.was_in_position = False
-        self.error_just_counted = False
+        self.hold_seconds = 0.0
+        self.side_seconds = {"left": 0.0, "right": 0.0}
+        self.good_seconds = 0.0
+        self.bad_seconds = 0.0
+        self.unassessed_seconds = 0.0
+        self.longest_hold = self.current_hold = 0.0
+        self.stage = "waiting"
+        self.status = "Get into side plank"
+        self.side = None
+        self.hip_offset = self.head_align = self.body_angle = None
+        self.last_time = self.last_quality = self.pose_since = self.invalid_since = None
+        self.pose_frames = 0
+        self.hip_history = deque(maxlen=3)
+        self.floor_history = deque(maxlen=3)
+        self.floor_clearance = None
+        self.hip_near_floor = None
+        self.floor_reference = {"left": None, "right": None}
+        self.reference_samples = deque()
+        self.floor_drop = None
+        self.relative_sag = None
+        self.head_history = deque(maxlen=3)
+        self.elbow_history = deque(maxlen=3)
+        self.elbow_shift = None
+        self.active = {code: False for code in self.LABELS}
+        self.pending = {}
+        self.events = []
 
-    def process(self, landmarks, workout_time):
-        r_sh = [landmarks[12].x, landmarks[12].y]
-        r_hip = [landmarks[24].x, landmarks[24].y]
-        r_ankle = [landmarks[28].x, landmarks[28].y]
-        l_sh = [landmarks[11].x, landmarks[11].y]
-        l_hip = [landmarks[23].x, landmarks[23].y]
-        l_ankle = [landmarks[27].x, landmarks[27].y]
+    def reset(self):
+        self.__init__()
 
-        angle_r = calculate_angle(r_sh, r_hip, r_ankle)
-        angle_l = calculate_angle(l_sh, l_hip, l_ankle)
-        avg_angle = (angle_r + angle_l) / 2
+    @classmethod
+    def _point(cls, landmarks, index, aspect):
+        p = landmarks[index] if index < len(landmarks) else None
+        if p is None or not (math.isfinite(p.x) and math.isfinite(p.y)
+                and 0 <= p.x <= 1 and 0 <= p.y <= 1
+                and (getattr(p, "visibility", 0) or 0) >= cls.MIN_VISIBILITY):
+            return None
+        return (p.x * aspect, p.y)
 
-        self.current_errors = []
-        current_time = time.time()
+    @staticmethod
+    def _signed_offset(a, b, p):
+        dx, dy = b[0]-a[0], b[1]-a[1]
+        length = math.hypot(dx, dy)
+        if length < 0.03 or abs(dx) < 0.5 * length:
+            return None
+        return 100 * (dx*(p[1]-a[1])-dy*(p[0]-a[0])) * (1 if dx > 0 else -1) / length**2
 
-        in_position = 155 < avg_angle < 195
+    def _support_clearance(self, sh, el, hip, ankle, length):
+        """Высота над приближенной линией опоры, не физический контакт с полом."""
+        support_length = math.dist(el, ankle)
+        if support_length < 0.50 * length or abs(el[1]-ankle[1]) > 0.25 * length:
+            return None, False
+        hip_offset = self._signed_offset(el, ankle, hip)
+        shoulder_offset = self._signed_offset(el, ankle, sh)
+        if hip_offset is None or shoulder_offset is None:
+            return None, False
+        clearance = -hip_offset * support_length / length
+        shoulder_clearance = -shoulder_offset * support_length / length
+        # Верх тела еще опирается на предплечье; полностью лежащий человек
+        # не считается удерживающим планку только из-за низкого таза.
+        near = (shoulder_clearance >= self.MIN_SHOULDER_CLEARANCE
+                and clearance <= self.FLOOR_CLEARANCE_LIMIT
+                and clearance <= self.FLOOR_RELATIVE_LIMIT * shoulder_clearance)
+        return clearance, near
 
-        if in_position:
-            if self.hold_start_time is None:
-                self.hold_start_time = current_time
-            self.counter = int(current_time - self.hold_start_time)
-            self.was_in_position = True
-            self.error_just_counted = False
+    def _measure(self, landmarks, aspect):
+        options = {}
+        # Камера видит грудь: нижнее плечо и его локоть задают опорную сторону.
+        for side, indices in self.SIDES.items():
+            ear, sh, el, wr, hip, knee, ankle = [self._point(landmarks, i, aspect) for i in indices]
+            other_indices = self.SIDES["right" if side == "left" else "left"]
+            other_sh = self._point(landmarks, other_indices[1], aspect)
+            if any(p is None for p in (sh, el, hip, knee, ankle, other_sh)):
+                continue
+            length = math.dist(sh, ankle)
+            if length < 0.10 or min(math.dist(sh, hip), math.dist(hip, knee),
+                                    math.dist(knee, ankle), math.dist(sh, el)) < 0.025:
+                continue
+            dx, dy = ankle[0]-sh[0], ankle[1]-sh[1]
+            if abs(dx) < 0.75 * length:
+                continue
+            # Плечи расположены друг над другом. Не принимаем обычную планку.
+            if sh[1] - other_sh[1] < 0.06 * length or abs(sh[0]-other_sh[0]) > 0.20 * length:
+                continue
+            knee_angle = float(calculate_angle(hip, knee, ankle))
+            along = ((hip[0]-sh[0])*dx + (hip[1]-sh[1])*dy) / length**2
+            offset = self._signed_offset(sh, ankle, hip)
+            if offset is None or abs(offset) > 30:
+                continue
+            clearance, near_floor = self._support_clearance(sh, el, hip, ankle, length)
+            near_floor = near_floor and offset >= 0
+            # При уже начатом удержании допускаем умеренное сгибание колена
+            # только в случае низкого таза, чтобы не потерять кадры нарушения.
+            # На входе низкий таз не запускает эту резервную ветку.
+            collapse = self.stage == "holding" and self.side == side and near_floor
+            knee_ok = knee_angle >= 145 or (collapse and knee_angle >= 110)
+            # Широкий допуск локтя: умеренная ошибка не останавливает таймер.
+            # Запястье может перекрываться или быть направлено в камеру.
+            if not (0.20 <= along <= 0.80 and knee_ok
+                    and el[1]-sh[1] >= 0.07*length
+                    and abs(el[0]-sh[0]) <= 0.32*length):
+                continue
+            elbow_shift = 100 * abs(el[0]-sh[0]) / length
+            # Центры парных точек уменьшают смещение от ширины плеч/головы.
+            other_ear = self._point(landmarks, other_indices[0], aspect)
+            other_hip = self._point(landmarks, other_indices[4], aspect)
+            head = None
+            if all(p is not None for p in (ear, other_ear, other_hip)):
+                mid = lambda a, b: ((a[0]+b[0])/2, (a[1]+b[1])/2)
+                e, shoulder, h = mid(ear, other_ear), mid(sh, other_sh), mid(hip, other_hip)
+                if math.dist(e, shoulder) >= 0.015 and math.dist(shoulder, h) >= 0.025:
+                    align = float(calculate_angle(e, shoulder, h))
+                    if math.isfinite(align):
+                        head = align
+            angle = float(calculate_angle(sh, hip, ankle))
+            score = min(landmarks[i].visibility for i in (indices[1], indices[2], indices[4], indices[5], indices[6], other_indices[1]))
+            options[side] = (score, angle, offset, head, elbow_shift, clearance, near_floor)
+        if not options:
+            return None
+        side = self.side if self.side in options else max(options, key=lambda x: options[x][0])
+        return side, options[side][1:]
+
+    def _relative_sag_check(self, now):
+        """Сравнение с устойчивой высотой этой стороны в текущей тренировке."""
+        floor, hip = self.floor_clearance, self.hip_offset
+        self.floor_drop = self.relative_sag = None
+        if floor is None or hip is None or self.side is None:
+            self.reference_samples.clear()
+            return
+        # Не используем явно поднятый таз, провисание и переходные кадры
+        # как эталон. Одна случайная высокая точка не меняет эталон.
+        if floor >= self.REF_MIN_CLEARANCE and abs(hip) <= self.REF_MAX_HIP_OFFSET:
+            samples = self.reference_samples
+            if samples and (now - samples[-1][0] > self.MAX_GAP
+                            or now < samples[-1][0]):
+                samples.clear()
+            samples.append((now, floor))
+            while len(samples) > 1 and now - samples[1][0] >= self.REF_CONFIRM_SEC - 1e-9:
+                samples.popleft()
+            values = [v for _, v in samples]
+            if max(values) - min(values) > self.REF_MAX_SPREAD:
+                samples.clear()
+                samples.append((now, floor))
+            elif len(samples) >= 3 and now - samples[0][0] >= self.REF_CONFIRM_SEC - 1e-9:
+                candidate = median(values)
+                prior = self.floor_reference[self.side]
+                self.floor_reference[self.side] = candidate if prior is None else max(prior, candidate)
         else:
-            self.hold_start_time = None
-            if self.was_in_position:
-                self.current_errors.append("Держите тело прямым")
-                self.log_error("sideplank_hips_sagging", workout_time)
-                self.was_in_position = False
+            self.reference_samples.clear()
+        reference = self.floor_reference[self.side]
+        if reference is not None:
+            self.floor_drop = reference - floor
+            self.relative_sag = (hip >= self.RELATIVE_SAG_MIN_OFFSET
+                                 and self.floor_drop >= self.RELATIVE_DROP_MIN
+                                 and self.floor_drop >= reference * self.RELATIVE_DROP_FRACTION)
 
-        error_happened = False
-        if avg_angle < 150 and not in_position:
-            self.current_errors.append("Поднимите таз")
-            if not self.error_just_counted:
-                self.log_error("sideplank_hips_sagging", workout_time)
-                self.error_just_counted = True
-                error_happened = True
+    def _clear_measurements(self):
+        self.reference_samples.clear()
+        self.floor_drop = self.relative_sag = None
+        self.hip_history.clear()
+        self.floor_history.clear()
+        self.floor_clearance = self.hip_near_floor = None
+        self.head_history.clear()
+        self.elbow_history.clear()
+        self.elbow_shift = None
+        self.pending.clear()
+        self.hip_offset = self.head_align = self.body_angle = None
+        self.last_quality = None
 
-        if not self.current_errors and not error_happened:
-            self.error_just_counted = False
+    def tracking_missing(self, workout_time, reason="Pose missing"):
+        self.events = []
+        self.current_errors = []
+        if self.invalid_since is None:
+            self.invalid_since = workout_time
+        self.last_time = self.pose_since = None
+        self.pose_frames = 0
+        self.current_hold = 0.0
+        self._clear_measurements()
+        if workout_time - self.invalid_since >= self.LOSS_GRACE:
+            self.active = {code: False for code in self.LABELS}
+            self.side = None
+        self.stage = "waiting"
+        self.status = reason + " - timer paused"
 
-        return avg_angle
+    def _check(self, code, violation, now):
+        # Каждое нарушение: один эпизод до подтвержденного исправления.
+        if violation is None:
+            self.pending.pop(code, None)
+            return None
+        if violation == self.active[code]:
+            self.pending.pop(code, None)
+            return violation
+        old = self.pending.get(code)
+        if old is None or old[0] != violation:
+            self.pending[code] = (violation, now, 1)
+            return None
+        target, since, frames = old
+        frames += 1
+        self.pending[code] = (target, since, frames)
+        if frames >= 3 and now - since >= self.CONFIRM_SEC - 1e-9:
+            self.active[code] = target
+            self.pending.pop(code, None)
+            if target:
+                self.log_error(code, now)
+                self.events.append(code)
+            return target
+        return None
+
+    def process(self, landmarks, workout_time, aspect_ratio=1.0):
+        self.events = []
+        self.current_errors = []
+        if self.last_time is not None and (workout_time - self.last_time > self.MAX_GAP
+                                           or workout_time < self.last_time):
+            if self.invalid_since is None:
+                self.invalid_since = self.last_time
+            self.tracking_missing(workout_time, "Frame gap")
+        measured = self._measure(landmarks, aspect_ratio)
+        if measured is None:
+            self.tracking_missing(workout_time, "Get into side plank / check visibility")
+            return None
+        if self.invalid_since is not None and workout_time - self.invalid_since >= self.LOSS_GRACE:
+            self.active = {code: False for code in self.LABELS}
+        self.invalid_since = None
+        side, (angle, offset, head, elbow_shift, clearance, near_floor) = measured
+        if side != self.side:
+            self._clear_measurements()
+            self.active = {code: False for code in self.LABELS}
+            self.last_time = None
+            self.pose_since = None
+            self.pose_frames = 0
+            self.current_hold = 0.0
+            self.side = side
+        self.body_angle = angle
+        self.elbow_history.append(elbow_shift)
+        self.elbow_shift = median(self.elbow_history) if len(self.elbow_history) == 3 else None
+        self.hip_history.append(offset)
+        self.hip_offset = median(self.hip_history) if len(self.hip_history) == 3 else None
+        if clearance is None:
+            self.floor_history.clear()
+            self.floor_clearance = self.hip_near_floor = None
+        else:
+            self.floor_history.append((clearance, near_floor))
+            if len(self.floor_history) == 3:
+                self.floor_clearance = median(v[0] for v in self.floor_history)
+                self.hip_near_floor = sum(v[1] for v in self.floor_history) >= 2
+            else:
+                self.floor_clearance = self.hip_near_floor = None
+        if head is None:
+            self.head_history.clear()
+            self.head_align = None
+        else:
+            self.head_history.append(head)
+            self.head_align = median(self.head_history) if len(self.head_history) == 3 else None
+        if self.pose_since is None:
+            self.pose_since = workout_time
+        self.pose_frames += 1
+        if self.pose_frames < 3 or workout_time - self.pose_since < self.ENTRY_CONFIRM_SEC - 1e-9:
+            self.stage = "waiting"
+            self.status = "Hold position - calibrating"
+            self.last_time = workout_time
+            return angle
+        self._relative_sag_check(workout_time)
+        hip_ready = self.hip_offset is not None
+        head_ready = self.head_align is not None
+        tests = {
+            "sideplank_hips_sagging": (self.hip_offset > self.HIP_SAG_LIMIT
+                                        or self.hip_near_floor is True
+                                        or self.relative_sag is True) if hip_ready else None,
+            "sideplank_hips_too_high": self.hip_offset < self.HIP_HIGH_LIMIT if hip_ready else None,
+            "sideplank_head_alignment": self.head_align < self.HEAD_ALIGN_LIMIT if head_ready else None,
+            "sideplank_elbow_position": self.elbow_shift > self.ELBOW_SHIFT_LIMIT if self.elbow_shift is not None else None,
+        }
+        states = {code: self._check(code, violation, workout_time) for code, violation in tests.items()}
+        self.current_errors = [self.LABELS[c] for c, state in states.items() if state is True]
+        quality = "bad" if any(v is True for v in states.values()) else (
+            "good" if all(v is False for v in states.values()) else "unassessed")
+        # Интервал учитывается только между двумя подтвержденными кадрами позы.
+        # На границах качества используем N/A, не приписываем весь интервал ошибке.
+        if self.stage == "holding" and self.last_time is not None and self.last_quality is not None:
+            dt = workout_time - self.last_time
+            if 0 <= dt <= self.MAX_GAP:
+                bucket = quality if quality == self.last_quality else "unassessed"
+                self.hold_seconds += dt
+                self.side_seconds[side] += dt
+                self.current_hold += dt
+                self.longest_hold = max(self.longest_hold, self.current_hold)
+                name = {"good": "good_seconds", "bad": "bad_seconds", "unassessed": "unassessed_seconds"}[bucket]
+                setattr(self, name, getattr(self, name) + dt)
+                self.counter = int(self.hold_seconds + 1e-9)
+        self.stage = "holding"
+        self.last_time, self.last_quality = workout_time, quality
+        self.status = {"good": "Hold - technique OK", "bad": "Correct position",
+                       "unassessed": "Hold - checking technique"}[quality]
+        return angle
+
 
 class ReverseLunge(BaseExercise):
+    """Обратный выпад: шаг назад, сгибание и возврат ног вместе.
+    side — передняя нога; side_counts — физическая нога, шагающая назад.
+    """
+    START_ANGLE = 150
+    DEPTH_ANGLE = 110
+    FINISH_ANGLE = 160
+    MIN_VISIBILITY = 0.45
+    STANDING_FRAMES = 3
+    CONFIRM_FRAMES = 2
+    MAX_GAP = 1.5
+    LOSS_GRACE = 0.65
+    MIN_MOVEMENT_TIME = 0.25
+    # Кадр зеркалируется до MediaPipe (как в SidePlank).
+    SIDES = {"left": (24, 26, 28, 12, 30, 32),
+             "right": (23, 25, 27, 11, 29, 31)}
+
     def __init__(self):
         super().__init__()
-        self.wrong_depth_start_time = None
-        self.low_angle_reached = False
-        self.error_just_counted = False
+        self.correct_counter = 0
+        self.side_counts = {"left": 0, "right": 0}
+        self.last_rep_min = self.last_rep_raw_min = None
+        self.last_rep_side = None
+        self.last_rep_front = None
+        self.last_back_angle = self.last_lean = None
+        self.last_posture = {}
+        self.posture_events = []
+        self.tracking_lost()
 
-    def process(self, landmarks, workout_time):
-        r_hip = [landmarks[24].x, landmarks[24].y]
-        r_knee = [landmarks[26].x, landmarks[26].y]
-        r_ankle = [landmarks[28].x, landmarks[28].y]
-        l_hip = [landmarks[23].x, landmarks[23].y]
-        l_knee = [landmarks[25].x, landmarks[25].y]
-        l_ankle = [landmarks[27].x, landmarks[27].y]
-        r_sh = [landmarks[12].x, landmarks[12].y]
+    def reset(self):
+        self.__init__()
 
-        angle_r = calculate_angle(r_hip, r_knee, r_ankle)
-        angle_l = calculate_angle(l_hip, l_knee, l_ankle)
-        bent_leg_angle = min(angle_r, angle_l)
-        torso_angle = calculate_angle(r_sh, r_hip, r_knee)
-
+    def tracking_lost(self):
+        self.stage = "waiting"
+        self.side = None
         self.current_errors = []
-        current_time = time.time()
+        self.status = "Stand tall to calibrate"
+        self.last_time = self.invalid_since = None
+        self.standing_frames = self.pending_frames = 0
+        self.pending_stage = None
+        self.raw_angle = self.min_angle = self.raw_min_angle = None
+        self.rep_started = None
+        self.angle_history = deque(maxlen=3)
+        self._diagnostics = []
+        self.base_feet = None
+        self.back_side = None
 
-        if bent_leg_angle < 160 and self.stage == "up":
-            self.stage = "going_down"
-            self.wrong_depth_start_time = None
-            self.low_angle_reached = False
-            self.error_just_counted = False
+    def tracking_missing(self, workout_time, reason="Pose missing"):
+        if self.stage in ("going_down", "down"):
+            self._diagnostics.append((None, None, None))
+        self.current_errors = []
+        self.raw_angle = None
+        self.angle_history.clear()
+        self.standing_frames = self.pending_frames = 0
+        self.pending_stage = None
+        if self.invalid_since is None:
+            self.invalid_since = workout_time
+        if (workout_time - self.invalid_since >= self.LOSS_GRACE or
+                (self.last_time is not None and workout_time - self.last_time > self.MAX_GAP)):
+            self.tracking_lost()
+            self.invalid_since = workout_time
+        self.status = reason + " - paused"
 
-        if bent_leg_angle < 105:
-            self.low_angle_reached = True
-
-        if bent_leg_angle > 160 and self.stage in ["down", "going_down"]:
-            self.stage = "up"
-            self.counter += 1
-            if not self.low_angle_reached:
-                self.current_errors.append("Согните колено глубже")
-                if not self.error_just_counted:
-                    self.log_error("revlunge_not_deep_enough", workout_time)
-                    self.error_just_counted = True
-            self.wrong_depth_start_time = None
-
-        error_happened = False
-        if self.stage in ["going_down", "down"]:
-            if torso_angle < 140:
-                self.current_errors.append("Выпрямите спину")
-                if not self.error_just_counted:
-                    self.log_error("torso_not_straight", workout_time)
-                    self.error_just_counted = True
-                    error_happened = True
-
-        if 105 < bent_leg_angle < 140 and self.stage in ["going_down", "down"]:
-            if self.wrong_depth_start_time is None:
-                self.wrong_depth_start_time = current_time
-            elif current_time - self.wrong_depth_start_time > 1.5:
-                if "Опуститесь ниже" not in self.current_errors:
-                    self.current_errors.append("Опуститесь ниже")
-                    if not self.error_just_counted:
-                        self.log_error("revlunge_stuck_high", workout_time)
-                        self.error_just_counted = True
-                        error_happened = True
+    def _confirmed(self, target):
+        if target is None:
+            self.pending_stage = None
+            self.pending_frames = 0
+            return False
+        if self.pending_stage != target:
+            self.pending_stage = target
+            self.pending_frames = 1
         else:
-            self.wrong_depth_start_time = None
+            self.pending_frames += 1
+        return self.pending_frames >= self.CONFIRM_FRAMES
 
-        if not self.current_errors and not error_happened:
-            self.error_just_counted = False
+    def process(self, landmarks, workout_time, aspect_ratio=1.0):
+        self.current_errors = []
+        if ((self.last_time is not None and not 0 <= workout_time - self.last_time <= self.MAX_GAP)
+                or (self.invalid_since is not None and workout_time - self.invalid_since >= self.LOSS_GRACE)):
+            self.tracking_lost()
 
-        return bent_leg_angle
+        def point(i):
+            p = landmarks[i] if i < len(landmarks) else None
+            if p is None or not (math.isfinite(p.x) and math.isfinite(p.y)
+                    and 0 <= p.x <= 1 and 0 <= p.y <= 1
+                    and (getattr(p, "visibility", 0) or 0) >= self.MIN_VISIBILITY):
+                return None
+            return (p.x * aspect_ratio, p.y)
+
+        legs, directions = {}, []
+        for side, indices in self.SIDES.items():
+            hip, knee, ankle, shoulder, heel, toe = map(point, indices)
+            if heel is not None and toe is not None:
+                dx = toe[0] - heel[0]
+                if abs(dx) >= .012:
+                    directions.append(1 if dx > 0 else -1)
+            if any(p is None for p in (hip, knee, ankle)):
+                continue
+            thigh, shin = math.dist(hip, knee), math.dist(knee, ankle)
+            if min(thigh, shin) < .015 or not .25 <= thigh / shin <= 4:
+                continue
+            angle = float(calculate_angle(hip, knee, ankle))
+            if not math.isfinite(angle):
+                continue
+            lean = None if shoulder is None or math.dist(shoulder, hip) < .03 else math.degrees(
+                math.atan2(abs(shoulder[0]-hip[0]), hip[1]-shoulder[1]))
+            legs[side] = (angle, ankle, thigh+shin, lean)
+        if len(legs) != 2:
+            self.tracking_missing(workout_time, "Both legs must be visible")
+            return None
+        self.last_time = workout_time
+        self.invalid_since = None
+        feet = {s: v[1][0] for s, v in legs.items()}
+        scale = max(v[2] for v in legs.values())
+        dx = feet['left'] - feet['right']
+        together = abs(dx) <= .20 * scale
+        straight = all(v[0] >= self.FINISH_ANGLE for v in legs.values())
+        direction = directions[0] if directions and len(set(directions)) == 1 else None
+        if self.stage == 'waiting':
+            self.standing_frames = self.standing_frames + 1 if together and straight and direction else 0
+            self.status = 'Stand tall with feet together'
+            if self.standing_frames >= self.STANDING_FRAMES:
+                self.stage = 'up'
+                self.base_feet = feet.copy()
+                self.status = 'Ready - step backward'
+            return None
+        if self.stage == 'up':
+            self.status = 'Ready - step backward'
+            if together and straight:
+                self.base_feet = feet.copy()
+                self.side = self.back_side = None
+                self.angle_history.clear()
+                self._confirmed(None)
+                return None
+            if direction is None or self.base_feet is None or abs(dx) < .30 * scale:
+                self._confirmed(None)
+                return None
+            front = 'left' if dx * direction > 0 else 'right'
+            back = 'right' if front == 'left' else 'left'
+            rear_delta = (feet[back]-self.base_feet[back])*direction
+            front_delta = (feet[front]-self.base_feet[front])*direction
+            # Не считать обычный выпад с шагом передней ноги вперед.
+            if rear_delta > -.18*scale or -rear_delta < abs(front_delta)+.08*scale:
+                self._confirmed(None)
+                self.status = 'Step backward, not forward'
+                return None
+            if self.side != front:
+                self.side, self.back_side = front, back
+                self.angle_history.clear()
+                self._confirmed(None)
+            self.raw_angle = legs[front][0]
+            self.angle_history.append(self.raw_angle)
+            angle = median(self.angle_history)
+            if not self._confirmed('going_down' if min(angle, legs[back][0]) < self.START_ANGLE else None):
+                return angle
+            self.stage = 'going_down'
+            self._confirmed(None)
+            self.rep_started = workout_time
+            self.min_angle = angle
+            self.raw_min_angle = self.raw_angle
+            self._diagnostics = []
+        else:
+            self.raw_angle = legs[self.side][0]
+            self.angle_history.append(self.raw_angle)
+            angle = median(self.angle_history)
+        self.min_angle = min(self.min_angle, angle)
+        self.raw_min_angle = min(self.raw_min_angle, self.raw_angle)
+        self._diagnostics.append((angle, legs[self.back_side][0], legs[self.side][3]))
+        if angle <= self.DEPTH_ANGLE:
+            self.stage = 'down'
+        self.status = 'Depth OK - bring feet together' if self.stage == 'down' else 'Lowering - target 110 deg'
+        if self._confirmed('up' if together and straight and angle >= self.FINISH_ANGLE else None):
+            if workout_time - self.rep_started >= self.MIN_MOVEMENT_TIME:
+                before = self.errors
+                self.counter += 1
+                self.side_counts[self.back_side] += 1
+                self.last_rep_side = self.back_side
+                self.last_rep_front = self.side
+                self.last_rep_min, self.last_rep_raw_min = self.min_angle, self.raw_min_angle
+                if self.stage == 'down':
+                    self.correct_counter += 1
+                    self.status = 'Rep counted - depth OK'
+                else:
+                    self.log_error('revlunge_not_deep_enough', workout_time)
+                    self.current_errors.append('Too shallow')
+                    self.status = 'Rep counted - too shallow'
+                rows = self._diagnostics
+                back_values, lean_values = [], []
+                for i in range(1, len(rows)-1):
+                    window = rows[i-1:i+2]
+                    if rows[i][0] is not None and rows[i][0] <= self.min_angle+10 and all(r[1] is not None for r in window):
+                        back_values.append(median(r[1] for r in window))
+                    if all(r[2] is not None for r in window):
+                        lean_values.append(median(r[2] for r in window))
+                self.last_back_angle = median(back_values) if back_values else None
+                self.last_lean = max(lean_values) if lean_values else None
+                # На первом этапе техника корпуса/заднего колена только измеряется.
+                self._record_rep_quality(before, checks_complete=False)
+            self.stage = 'up'
+            self._confirmed(None)
+            self.rep_started = None
+            self._diagnostics = []
+            self.base_feet = feet.copy()
+            self.side = self.back_side = None
+            self.angle_history.clear()
+        return angle
 
 class CalfRaise(BaseExercise):
     def __init__(self):
