@@ -102,6 +102,12 @@ if isinstance(exercise, ReverseLunge):
     print(f"[ReverseLunge] exercises.py: {sys.modules[ReverseLunge.__module__].__file__}", flush=True)
     if actual != expected:
         raise SystemExit("ReverseLunge: replace both main.py and exercises.py with matching versions")
+if isinstance(exercise, CalfRaise):
+    expected = "calfraise-v11"
+    actual = getattr(exercise, "VERSION", "unknown")
+    print(f"[CalfRaise] main={expected} exercises={actual}", flush=True)
+    if actual != expected:
+        raise SystemExit("CalfRaise: replace both main.py and exercises.py with matching versions")
 if isinstance(exercise, Squat):
     exercise.posture_enabled = "--no-posture" not in sys.argv
 
@@ -370,7 +376,7 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 smoothed_landmarks.clear()
                 cv2.putText(frame, exercise.status, (10, 110),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
-            elif isinstance(exercise, (PushUp, Lunge, GluteBridge, Crunch, ReverseLunge)):
+            elif isinstance(exercise, (PushUp, Lunge, GluteBridge, Crunch, ReverseLunge, CalfRaise)):
                 exercise.tracking_missing(time.monotonic() - training_start_time)
                 smoothed_landmarks.clear()
                 cv2.putText(frame, exercise.status, (10, 110),
@@ -643,6 +649,71 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                     cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
                 for code in exercise.events:
                     print(f"[Ошибка боковой планки] t={current_workout_time:.1f} {code} | Hip={hip} | Head={head} | Elbow={elbow} | Floor={floor} | Low={low} | Ref={ref} | Drop={drop} | Rel={rel}", flush=True)
+            elif isinstance(exercise, CalfRaise):
+                reps_before = exercise.counter
+                h, w = frame.shape[:2]
+                angle = exercise.process(raw_landmarks, current_workout_time, aspect_ratio=w / h)
+                left = "N/A" if exercise.side_lifts["left"] is None else f"{exercise.side_lifts['left'] * 100:+.1f}%"
+                right = "N/A" if exercise.side_lifts["right"] is None else f"{exercise.side_lifts['right'] * 100:+.1f}%"
+                lift = "N/A" if exercise.current_lift is None else f"{exercise.current_lift * 100:+.1f}%"
+                peak = f"{exercise.peak_lift * 100:.1f}%"
+                knee = exercise.current_knee_angle if exercise.stage in ("going_up", "up") else None
+                knee_text = "N/A" if knee is None else f"{knee:.1f}"
+                lean = exercise.current_lean_angle if exercise.stage in ("going_up", "up") else None
+                lean_text = "N/A" if lean is None else f"{lean:.1f}"
+                cv2.putText(frame, f"Knee: {knee_text} | Lean: {lean_text}",
+                            (10, 215), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 255), 2)
+                for y, text in ((110, f"Lift: {lift} | L: {left} | R: {right}"),
+                                (145, f"Stage: {exercise.stage} | Peak: {peak}"),
+                                (180, exercise.status)):
+                    cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX,
+                                0.58, (0, 255, 255), 2)
+                debug_state = (exercise.stage, exercise.status)
+                if (debug_state != exercise.last_debug_state
+                        or current_workout_time - exercise.last_debug_time >= 1.0):
+                    def calf_fmt(v):
+                        return "N/A" if v is None else f"{v * 100:+.1f}%"
+                    diagnostics = " ".join(
+                        f"{s[0].upper()}(ankle={calf_fmt(d.get('ankle'))},body={calf_fmt(d.get('body'))},"
+                        f"heel={calf_fmt(d.get('relative'))},shift={calf_fmt(d.get('shift'))},mode={d.get('motion_mode', '-')})"
+                        for s, d in exercise.details.items())
+                    print(f"[Подъёмы на носки] t={current_workout_time:.1f} "
+                          f"stage={exercise.stage} L={left} R={right} "
+                          f"lift={lift} peak={peak} target={exercise.TARGET_THRESHOLD * 100:.1f}% "
+                          f"side={exercise.side or '-'} refs={','.join(exercise.baselines) or '-'} "
+                          f"{diagnostics} knee={knee_text} lean={lean_text} count={exercise.counter} status={exercise.status}", flush=True)
+                    exercise.last_debug_state = debug_state
+                    exercise.last_debug_time = current_workout_time
+                if exercise.counter > reps_before:
+                    summary = []
+                    for name, stats in exercise.last_rep_diagnostics.items():
+                        value = stats["peak"]
+                        is_angle = name in ("foot_angle", "ankle_angle")
+                        formatted = ("N/A" if value is None else
+                                     f"{value:.1f}°" if is_angle else f"{100*value:.1f}%")
+                        summary.append(f"{name}={formatted} ({stats['valid']}/{stats['frames']})")
+                    print(f"[Амплитуда {exercise.counter}] side={exercise.last_rep_side} " + "; ".join(summary), flush=True)
+                    check = exercise.last_height_check
+                    print(f"[Оценка высоты {exercise.counter}] mode={check['mode']} "
+                          f"height_ok={check['height_ok']} angles_low={check['angles_low']} "
+                          f"tolerance_used={check['tolerance_used']} "
+                          f"foot_target={exercise.FOOT_ANGLE_TARGET:.1f}° "
+                          f"ankle_target={exercise.ANKLE_ANGLE_TARGET:.1f}° "
+                          f"missing={check['missing']} verdict={check['verdict']}", flush=True)
+                    knee_check = exercise.last_knee_check
+                    knee_min = "N/A" if knee_check["minimum"] is None else f"{knee_check['minimum']:.1f}°"
+                    print(f"[Оценка коленей {exercise.counter}] min={knee_min} "
+                          f"limit={exercise.KNEE_LIMIT:.1f}° valid={knee_check['valid']}/{knee_check['frames']} "
+                          f"run={knee_check['run']} verdict={knee_check['verdict']}", flush=True)
+                    lean_check = exercise.last_lean_check
+                    lean_max = "N/A" if lean_check["maximum"] is None else f"{lean_check['maximum']:.1f}°"
+                    print(f"[Оценка наклона {exercise.counter}] max={lean_max} "
+                          f"limit={exercise.LEAN_LIMIT:.1f}° valid={lean_check['valid']}/{lean_check['frames']} "
+                          f"run={lean_check['run']} verdict={lean_check['verdict']}", flush=True)
+                    print(f"Повторение {exercise.counter}: максимальный подъём={exercise.last_rep_max:.1f}% "
+                          f"(порог {exercise.TARGET_THRESHOLD * 100:.1f}%), "
+                          f"высота ОК: {exercise.correct_counter}; ошибок: {exercise.errors}; "
+                          f"оценка: {REP_QUALITY_LABELS[exercise.last_rep_quality]}", flush=True)
             else:
                 angle = exercise.process(smoothed_list, current_workout_time)
 
@@ -708,6 +779,12 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                             cv2.FONT_HERSHEY_SIMPLEX, 0.70, (0, 255, 0), 2)
                 cv2.putText(frame, f"Good: {exercise.good_seconds:.1f} Bad: {exercise.bad_seconds:.1f} N/A: {exercise.unassessed_seconds:.1f}",
                             (10, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.49, (0, 255, 0), 2)
+            elif isinstance(exercise, CalfRaise):
+                cv2.putText(frame, f"Reps: {exercise.counter} | Height OK: {exercise.correct_counter} | Err: {exercise.errors}",
+                            (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 0), 2)
+                lift_text = "N/A" if exercise.current_lift is None else f"{exercise.current_lift * 100:.1f}%"
+                cv2.putText(frame, f"Lift: {lift_text} | {exercise.stage}", (10, 70),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 0), 2)
             else:
                 cv2.putText(frame, f"{ex_name}: {exercise.counter}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
 
@@ -775,6 +852,16 @@ cv2.destroyAllWindows()
 print("\n--- ТРЕНИРОВКА ЗАВЕРШЕНА ---")
 print(f"Упражнение: {ex_name}")
 print(f"Повторений / секунд: {exercise.counter}")
+if isinstance(exercise, CalfRaise):
+    print(f"Повторений с достаточной высотой подъёма: {exercise.correct_counter}")
+    print(f"Ошибок недостаточной высоты подъёма: {exercise.error_stats.get('calfraise_not_high_enough', {}).get('count', 0)}")
+    print(f"Ошибок сгибания коленей: {exercise.error_stats.get('calfraise_knees_bent', {}).get('count', 0)}")
+    print(f"Ошибок чрезмерного наклона корпуса: {exercise.error_stats.get('calfraise_excessive_lean', {}).get('count', 0)}")
+    print(f"Повторений без зарегистрированных ошибок: {exercise.correct_reps}")
+    print(f"Повторений с ошибками: {exercise.incorrect_reps}")
+    print(f"Повторений с недостаточными данными: {exercise.unassessed_reps}")
+    if exercise.last_rep_max is not None:
+        print(f"Максимальный подъём последнего повторения: {exercise.last_rep_max:.1f}%")
 if isinstance(exercise, Squat):
     print(f"Ошибок глубины: {exercise.error_stats.get('squat_not_deep_enough', {}).get('count', 0)}")
     print(f"Ошибок наклона: {exercise.error_stats.get('squat_excessive_lean', {}).get('count', 0)}")
