@@ -9,6 +9,7 @@ export const routes = {
   // Экран камеры ещё не подключён. Кнопка уже вызывает navigate(routes.camera).
   // Чтобы связь заработала, в App.js нужно отрисовать экран на этот route.
   camera: 'Camera',
+  workoutResult: 'WorkoutResult',
   // Экран сброса пароля ещё не подключён. Кнопка «Забыли пароль?» уже вызывает
   // navigate(routes.passwordReset). Дальше два запроса спецификации:
   // POST /auth/password-reset { email } → 202

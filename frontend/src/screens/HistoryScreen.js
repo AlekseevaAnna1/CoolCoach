@@ -10,6 +10,7 @@ import {
 import { ApiError } from '../api/client';
 import { loadStats, loadWorkoutsOnDate, loadWorkoutsOnDates } from '../api/history';
 import BottomBar, { TAB_BAR_HEIGHT_RATIO } from '../components/BottomBar';
+import { getErrorLabel } from '../constants/errorLabels';
 
 const WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 const MONTHS = [
@@ -278,7 +279,7 @@ export default function HistoryScreen() {
 
         <View style={styles.summaryCard}>
           <Text style={styles.summaryLabel}>Топ-1 зона роста</Text>
-          <Text style={styles.summaryValue}>{topErrorType || 'Нет данных'}</Text>
+          <Text style={styles.summaryValue}>{getErrorLabel(topErrorType)}</Text>
           {topErrorShare == null ? null : (
             <Text style={styles.summaryValue}>{`${topErrorShare}%`}</Text>
           )}

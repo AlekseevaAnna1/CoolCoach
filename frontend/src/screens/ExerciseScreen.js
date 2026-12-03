@@ -80,7 +80,9 @@ export default function ExerciseScreen({ exerciseId }) {
           <Pressable
             accessibilityRole="button"
             testID="exercise_camera"
-            onPress={() => navigate(routes.camera, { exerciseId: exercise.exercise_id })}
+            onPress={() => navigate(routes.camera, {
+              exerciseId: exercise.exercise_id
+            })}
             style={styles.camera}
           >
             <Text>Включить камеру</Text>

@@ -6,6 +6,8 @@ import HistoryScreen from './src/screens/HistoryScreen';
 import HomeScreen from './src/screens/HomeScreen';
 import LoginScreen from './src/screens/LoginScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
+import WorkoutResultScreen from './src/screens/WorkoutResultScreen';
+import CameraScreen from './src/screens/CameraScreen';
 
 export default function App() {
   const [screen, setScreen] = useState({ route: routes.register, params: {} });
@@ -20,6 +22,8 @@ export default function App() {
       || route === routes.home
       || route === routes.history
       || route === routes.exercise
+      || route === routes.workoutResult
+      || route === routes.camera
     ) {
       setScreen({ route, params });
     }
@@ -34,7 +38,21 @@ export default function App() {
     current = <HistoryScreen />;
   } else if (screen.route === routes.exercise) {
     current = <ExerciseScreen exerciseId={screen.params.exerciseId} />;
-  }
+  } else if (screen.route === routes.workoutResult) {
+  current = (
+    <WorkoutResultScreen
+      exerciseId={screen.params.exerciseId}
+      startedAt={screen.params.startedAt}
+      result={screen.params.result}
+    />
+  );
+} else if (screen.route === routes.camera) {
+  current = (
+    <CameraScreen
+      exerciseId={screen.params.exerciseId}
+    />
+  );
+}
 
   return (
     <>
