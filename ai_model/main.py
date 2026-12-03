@@ -114,6 +114,12 @@ if isinstance(exercise, LateralRaise):
     print(f"[LateralRaise] main={expected} exercises={actual}", flush=True)
     if actual != expected:
         raise SystemExit("LateralRaise: replace both main.py and exercises.py with matching versions")
+if isinstance(exercise, LegRaise):
+    expected = "legraise-reference-v4"
+    actual = getattr(exercise, "VERSION", "unknown")
+    print(f"[LegRaise] main={expected} exercises={actual}", flush=True)
+    if actual != expected:
+        raise SystemExit("LegRaise: replace both main.py and exercises.py with matching versions")
 if isinstance(exercise, Squat):
     exercise.posture_enabled = "--no-posture" not in sys.argv
 
@@ -143,6 +149,25 @@ squat_warning_until = 0.0
 last_reported_rep = 0
 bridge_warning_until = 0.0
 bridge_warnings = []
+legraise_last_state = None
+legraise_last_debug = -2.0
+legraise_printed = 0
+
+def print_legraise_quality(exercise):
+    d = exercise.last_finalized
+    if d is None:
+        return
+    for key, label, limit, factor, unit in (
+            ("knee", "Оценка коленей", exercise.KNEE_LIMIT, 1, "°"),
+            ("heel", "Оценка пяток", exercise.HEEL_CLEARANCE, 100, "%"),
+            ("pelvis", "Оценка подъёма таза (косвенно поясница)", exercise.PELVIS_RISE, 100, "%")):
+        s = d["checks"][key]
+        val = "N/A" if s["extreme"] is None else f"{s['extreme']*factor:.1f}{unit}"
+        print(f"[{label} {d['number']}] value={val} limit={limit*factor:.1f}{unit} "
+              f"valid={s['filtered']}/{s['frames']} run={s['longest']} "
+              f"calibrated={d['calibrated']} rejects={s.get('rejects', {})} verdict={s['verdict']}", flush=True)
+    print(f"Повторение {d['number']}: итоговая оценка: {REP_QUALITY_LABELS[d['quality']]}", flush=True)
+
 lateral_last_state = None
 lateral_last_debug = -2.0
 reverse_last_state = None
@@ -395,6 +420,20 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                     print(f"[Разведение гантелей] t={debug_time:.1f} stage={exercise.stage} "
                           f"Pose=N/A count={exercise.counter} status={exercise.status}", flush=True)
                     lateral_last_state, lateral_last_debug = state, debug_time
+            elif isinstance(exercise, LegRaise):
+                debug_time = time.monotonic() - training_start_time
+                exercise.tracking_missing(debug_time)
+                smoothed_landmarks.clear()
+                cv2.putText(frame, exercise.status, (10, 145),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+                state = (exercise.stage, exercise.status, exercise.counter)
+                if state != legraise_last_state or debug_time - legraise_last_debug >= 1.0:
+                    print(f"[Подъёмы ног] t={debug_time:.1f} stage={exercise.stage} "
+                          f"Pose=N/A count={exercise.counter} status={exercise.status}", flush=True)
+                    legraise_last_state, legraise_last_debug = state, debug_time
+                if exercise.finalized_counter > legraise_printed:
+                    print_legraise_quality(exercise)
+                    legraise_printed = exercise.finalized_counter
             elif isinstance(exercise, (PushUp, Lunge, GluteBridge, Crunch, ReverseLunge, CalfRaise)):
                 exercise.tracking_missing(time.monotonic() - training_start_time)
                 smoothed_landmarks.clear()
@@ -793,6 +832,41 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                               f"{limits}refs={','.join(exercise.shrug_reference) or '-'} verdict={check['verdict']}", flush=True)
                     print(f"Повторение {exercise.counter}: высота ОК: {exercise.correct_counter}; "
                           f"ошибок: {exercise.errors}; оценка: {REP_QUALITY_LABELS[exercise.last_rep_quality]}", flush=True)
+            elif isinstance(exercise, LegRaise):
+                before = exercise.counter
+                h, w = frame.shape[:2]
+                angle = exercise.process(raw_landmarks, current_workout_time, aspect_ratio=w / h)
+                if angle is None:
+                    smoothed_landmarks.clear()
+                def leg_value(v):
+                    return "N/A" if v is None else f"{v:.1f}"
+                def leg_side_text(side):
+                    row = exercise.details.get(side)
+                    return "N/A" if row is None else f"{row['angle']:.1f}/knee={leg_value(row['knee'])}/tilt={row['tilt']:.1f}"
+                left, right = leg_side_text("left"), leg_side_text("right")
+                state = (exercise.stage, exercise.status, exercise.counter)
+                if state != legraise_last_state or current_workout_time - legraise_last_debug >= 1.0:
+                    print(f"[Подъёмы ног] t={current_workout_time:.1f} stage={exercise.stage} "
+                          f"side={exercise.side} angle={leg_value(angle)} L={left} R={right} "
+                          f"count={exercise.counter} status={exercise.status}", flush=True)
+                    legraise_last_state, legraise_last_debug = state, current_workout_time
+                cv2.putText(frame, "Floor ref: OK" if exercise.reference is not None else "Floor ref: N/A - calibrate at start", (10, 180),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.53, (0, 255, 255), 2)
+                cv2.putText(frame, f"Leg: {leg_value(angle)} | Side: {exercise.side or '-'}", (10, 110),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 255), 2)
+                cv2.putText(frame, exercise.status, (10, 145),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+                if exercise.finalized_counter > legraise_printed:
+                    print_legraise_quality(exercise)
+                    legraise_printed = exercise.finalized_counter
+                if exercise.counter > before:
+                    d = exercise.last_rep
+                    print(f"[Оценка высоты ног {exercise.counter}] side={d['side']} max={d['peak']:.1f}° "
+                          f"raw_max={d['raw_peak']:.1f}° target={exercise.TARGET_ANGLE:.1f}° "
+                          f"knee_min={leg_value(d['knee_min'])} valid={d['valid']}/{d['frames']} "
+                          f"missing={d['missing']} duration={d['duration']:.2f}s verdict={d['verdict']}", flush=True)
+                    print(f"Повторение {exercise.counter}: высота ОК: {exercise.correct_counter}; "
+                          f"ошибок на данный момент: {exercise.errors}; нижняя точка ещё оценивается", flush=True)
             else:
                 angle = exercise.process(smoothed_list, current_workout_time)
 
@@ -869,6 +943,11 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                             (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.70, (0, 255, 0), 2)
                 cv2.putText(frame, f"Bad: {exercise.incorrect_reps} N/A: {exercise.unassessed_reps} Err: {exercise.errors}",
                             (10, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.53, (0, 255, 0), 2)
+            elif isinstance(exercise, LegRaise):
+                cv2.putText(frame, f"Reps: {exercise.counter} | Height OK: {exercise.correct_counter}",
+                            (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.70, (0, 255, 0), 2)
+                cv2.putText(frame, f"Bad: {exercise.incorrect_reps} N/A: {exercise.unassessed_reps} Err: {exercise.errors}",
+                            (10, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.53, (0, 255, 0), 2)
             else:
                 cv2.putText(frame, f"{ex_name}: {exercise.counter}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
 
@@ -936,6 +1015,20 @@ cv2.destroyAllWindows()
 print("\n--- ТРЕНИРОВКА ЗАВЕРШЕНА ---")
 print(f"Упражнение: {ex_name}")
 print(f"Повторений / секунд: {exercise.counter}")
+if isinstance(exercise, LegRaise):
+    exercise.finish_pending()
+    if exercise.finalized_counter > legraise_printed:
+        print_legraise_quality(exercise)
+        legraise_printed = exercise.finalized_counter
+    print(f"Повторений с достаточной высотой ног: {exercise.correct_counter}")
+    print(f"Ошибок недостаточной высоты: {exercise.error_stats.get('legraise_not_high_enough', {}).get('count', 0)}")
+    print(f"Ошибок сильного сгибания коленей: {exercise.error_stats.get('legraise_knees_bent', {}).get('count', 0)}")
+    print(f"Ошибок опускания пяток к полу: {exercise.error_stats.get('legraise_heels_touch_floor', {}).get('count', 0)}")
+    print(f"Ошибок подъёма таза (косвенная оценка поясницы): {exercise.error_stats.get('legraise_lower_back_lift', {}).get('count', 0)}")
+    print(f"Повторений без зарегистрированных ошибок: {exercise.correct_reps}")
+    print(f"Повторений с ошибками: {exercise.incorrect_reps}")
+    print(f"Повторений с недостаточными данными: {exercise.unassessed_reps}")
+    print("Этап 2: высота, колени, пятки относительно калиброванной линии и подъём таза; оценка по видимой стороне.")
 if isinstance(exercise, LateralRaise):
     print(f"Повторений с достаточной высотой рук: {exercise.correct_counter}")
     print(f"Ошибок недостаточной высоты: {exercise.error_stats.get('lateralraise_not_high_enough', {}).get('count', 0)}")
