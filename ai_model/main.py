@@ -95,6 +95,13 @@ if ExerciseClass is PushUp:
     print(f"Режим: {exercise.mode}")
 else:
     exercise = ExerciseClass()
+if isinstance(exercise, ReverseLunge):
+    expected = "revlunge-posture-v3"
+    actual = getattr(exercise, "POSTURE_VERSION", "unknown")
+    print(f"[ReverseLunge] main={expected} exercises={actual}", flush=True)
+    print(f"[ReverseLunge] exercises.py: {sys.modules[ReverseLunge.__module__].__file__}", flush=True)
+    if actual != expected:
+        raise SystemExit("ReverseLunge: replace both main.py and exercises.py with matching versions")
 if isinstance(exercise, Squat):
     exercise.posture_enabled = "--no-posture" not in sys.argv
 
@@ -124,6 +131,8 @@ squat_warning_until = 0.0
 last_reported_rep = 0
 bridge_warning_until = 0.0
 bridge_warnings = []
+reverse_last_state = None
+reverse_last_debug = -1.0
 crunch_last_stage = None
 crunch_last_debug = -2.0
 crunch_warning_until = 0.0
@@ -213,6 +222,91 @@ def print_posture(exercise):
         print(f"[Ошибка корпуса] {code}: {name}={value:.1f}°", flush=True)
 
 
+def reverse_lunge_diagnostic(exercise, landmarks, aspect):
+    """Только вывод измерений; не меняет состояние и статистику упражнения."""
+    def point(i):
+        p = landmarks[i] if i < len(landmarks) else None
+        if p is None or not (np.isfinite(p.x) and np.isfinite(p.y)
+                and 0 <= p.x <= 1 and 0 <= p.y <= 1
+                and (getattr(p, "visibility", 0) or 0) >= exercise.MIN_VISIBILITY):
+            return None
+        return np.array([p.x * aspect, p.y], dtype=float)
+
+    def fmt(v):
+        return "N/A" if v is None else f"{v:.1f}"
+
+    legs, directions = {}, []
+    rejected = {}
+    for side, indices in exercise.SIDES.items():
+        hip, knee, ankle, shoulder, heel, toe = map(point, indices)
+        if heel is not None and toe is not None and abs(toe[0] - heel[0]) >= .012:
+            directions.append(1 if toe[0] > heel[0] else -1)
+        if any(p is None for p in (hip, knee, ankle)):
+            rejected[side] = "missing:" + ",".join(name for name, p in (("hip", hip), ("knee", knee), ("ankle", ankle)) if p is None)
+            continue
+        a, b = hip - knee, ankle - knee
+        thigh, shin = np.linalg.norm(a), np.linalg.norm(b)
+        if min(thigh, shin) < .015 or not .25 <= thigh / shin <= 4:
+            rejected[side] = "leg_geometry"
+            continue
+        angle = np.degrees(np.arccos(np.clip(np.dot(a, b) / (thigh * shin), -1, 1)))
+        lean = None if shoulder is None or np.linalg.norm(shoulder - hip) < .03 else np.degrees(
+            np.arctan2(abs(shoulder[0] - hip[0]), hip[1] - shoulder[1]))
+        legs[side] = (angle, ankle[0], thigh + shin, lean)
+    raw_direction = directions[0] if directions and len(set(directions)) == 1 else None
+    direction = exercise.facing
+    spread = None
+    steps = {"left": None, "right": None}
+    if len(legs) == 2:
+        scale = max(v[2] for v in legs.values())
+        spread = 100 * abs(legs["left"][1] - legs["right"][1]) / scale
+        if direction is not None and exercise.base_feet is not None:
+            steps = {side: 100 * (v[1] - exercise.base_feet[side]) * direction / scale
+                     for side, v in legs.items()}
+    knee_text = "/".join(fmt(legs[side][0] if side in legs else None) for side in ("left", "right"))
+    lean_text = "/".join(fmt(legs[side][3] if side in legs else None) for side in ("left", "right"))
+    # Read-only snapshot of the gates after process(); no exercise state is changed.
+    gates = []
+    if len(legs) != 2:
+        gates.extend(f"{side}:{reason}" for side, reason in rejected.items())
+    else:
+        together = spread <= 20.0
+        straight = all(v[0] >= exercise.FINISH_ANGLE for v in legs.values())
+        if exercise.stage == "waiting":
+            if not together: gates.append("feet_apart")
+            if not straight: gates.append("knees_not_straight")
+            if direction is None: gates.append("facing_unconfirmed")
+            if not gates: gates.append("standing_confirmation")
+        elif exercise.stage == "up":
+            if together and straight:
+                gates.append("ready")
+            elif direction is None or exercise.base_feet is None:
+                gates.append("no_reference")
+            elif spread < 30.0:
+                gates.append("spread_below_30")
+            else:
+                front = "left" if (legs["left"][1] - legs["right"][1]) * direction > 0 else "right"
+                back = "right" if front == "left" else "left"
+                if steps[back] > -18.0: gates.append("rear_step_below_18")
+                if -steps[back] < abs(steps[front]) + 8.0: gates.append("rear_step_not_dominant")
+                if not gates: gates.append("start_confirmation" if min(legs[front][0], legs[back][0]) < exercise.START_ANGLE else "knees_not_bent")
+        else:
+            if not together: gates.append("feet_apart")
+            if not straight: gates.append("knees_not_straight")
+            if exercise.angle_history and float(np.median(exercise.angle_history)) < exercise.FINISH_ANGLE:
+                gates.append("filtered_front_not_straight")
+            if not gates: gates.append("finish_confirmation")
+    filtered = float(np.median(exercise.angle_history)) if exercise.angle_history else None
+    pending = f"{exercise.pending_stage or '-'}:{exercise.pending_frames}"
+    return (f"KneeL/R={knee_text} LeanL/R={lean_text} Spread={fmt(spread)}% "
+            f"StepL/R={fmt(steps['left'])}/{fmt(steps['right'])}% "
+            f"Facing={direction if direction is not None else 'N/A'} "
+            f"RawFacing={raw_direction if raw_direction is not None else 'N/A'} "
+            f"Gap={exercise.invalid_since is not None} "
+            f"Gate={','.join(gates) or 'OK'} Stand={exercise.standing_frames} "
+            f"Pending={pending} FrontFilt={fmt(filtered)} [diag-v2]")
+
+
 with PoseLandmarker.create_from_options(options) as landmarker:
     while cap.isOpened():
         success, frame = cap.read()
@@ -281,6 +375,15 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 smoothed_landmarks.clear()
                 cv2.putText(frame, exercise.status, (10, 110),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+                if isinstance(exercise, ReverseLunge):
+                    debug_time = time.monotonic() - training_start_time
+                    reverse_state = (exercise.stage, exercise.status, exercise.back_side)
+                    if reverse_state != reverse_last_state or debug_time - reverse_last_debug >= 1.0:
+                        print(f"[Обратные выпады] t={debug_time:.1f} stage={exercise.stage} "
+                              f"front={exercise.side} back={exercise.back_side} Pose=N/A "
+                              f"count={exercise.counter} status={exercise.status}", flush=True)
+                        reverse_last_state = reverse_state
+                        reverse_last_debug = debug_time
 
         if workout_started and result.pose_landmarks:
             raw_landmarks = result.pose_landmarks[0]
@@ -414,6 +517,14 @@ with PoseLandmarker.create_from_options(options) as landmarker:
             elif isinstance(exercise, ReverseLunge):
                 h, w = frame.shape[:2]
                 angle = exercise.process(raw_landmarks, current_workout_time, aspect_ratio=w / h)
+                reverse_state = (exercise.stage, exercise.status, exercise.back_side)
+                if reverse_state != reverse_last_state or current_workout_time - reverse_last_debug >= 1.0:
+                    diagnostics = reverse_lunge_diagnostic(exercise, raw_landmarks, w / h)
+                    print(f"[Обратные выпады] t={current_workout_time:.1f} stage={exercise.stage} "
+                          f"front={exercise.side} back={exercise.back_side} {diagnostics} "
+                          f"count={exercise.counter} status={exercise.status}", flush=True)
+                    reverse_last_state = reverse_state
+                    reverse_last_debug = current_workout_time
                 angle_text = f"Front knee: {angle:.1f}" if angle is not None else "Front knee: N/A"
                 for y, text in ((110, angle_text), (145, f"Stage: {exercise.stage}"),
                                 (180, f"Step back: {exercise.back_side or '-'}"), (215, exercise.status),
@@ -421,6 +532,14 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                     cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                 if exercise.counter != last_reported_rep:
                     last_reported_rep = exercise.counter
+                    for name, stats in exercise.last_posture.items():
+                        value = "N/A" if stats["value"] is None else f"{stats['value']:.1f}°"
+                        print(f"[Техника, повторение {exercise.counter}] {name}={value} "
+                              f"({stats['valid']}/{stats['frames']} кадров; фильтр: {stats['filtered']}; "
+                              f"coverage={stats['coverage']:.0%}; run={stats['violation_run']}; "
+                              f"verdict={stats['verdict']})", flush=True)
+                    for code, value, limit in exercise.posture_events:
+                        print(f"[Ошибка техники] {code}: {value:.1f}° (порог {limit:g}°)", flush=True)
                     back = "N/A" if exercise.last_back_angle is None else f"{exercise.last_back_angle:.1f}°"
                     lean = "N/A" if exercise.last_lean is None else f"{exercise.last_lean:.1f}°"
                     print(f"Повторение {exercise.counter}: шаг назад {exercise.last_rep_side}, передняя нога {exercise.last_rep_front}, "
@@ -480,6 +599,10 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                     last_reported_rep = exercise.counter
                     crunch_warnings = list(exercise.current_errors)
                     crunch_warning_until = time.monotonic() + 2.0
+                    head_ref = exercise.tech_reference.get("head")
+                    head_ref_text = "N/A" if head_ref is None else f"{head_ref:.1f}°"
+                    print(f"[Пресс, повторение {exercise.counter}] Head ref={head_ref_text} "
+                          f"({exercise.head_reference_status})", flush=True)
                     for name, stats in exercise.last_posture.items():
                         unit = "%" if name in ("Hip shift", "Hip lift", "Foot shift") else "°"
                         value = "N/A" if stats["value"] is None else f"{stats['value']:.1f}{unit}"
@@ -680,7 +803,8 @@ if isinstance(exercise, ReverseLunge):
     print(f"Шагов назад правой ногой: {exercise.side_counts['right']}")
     print(f"Ошибок глубины: {exercise.error_stats.get('revlunge_not_deep_enough', {}).get('count', 0)}")
     print(f"Повторений с достаточной глубиной: {exercise.correct_counter}")
-    print("Положение корпуса и заднего колена: пока только измерения")
+    print(f"Ошибок наклона корпуса: {exercise.error_stats.get('revlunge_excessive_lean', {}).get('count', 0)}")
+    print(f"Ошибок сгибания заднего колена: {exercise.error_stats.get('revlunge_back_knee_not_bent', {}).get('count', 0)}")
 if isinstance(exercise, GluteBridge):
     print(f"Ошибок высоты подъема: {exercise.error_stats.get('bridge_not_high_enough', {}).get('count', 0)}")
     print(f"Повторений с достаточной высотой: {exercise.correct_counter}")

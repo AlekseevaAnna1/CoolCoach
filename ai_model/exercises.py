@@ -1382,6 +1382,7 @@ class Crunch(BaseExercise):
         self.current_errors = []
         self.tech_reference_frames = deque(maxlen=30)
         self.tech_reference = {}
+        self.head_reference_status = "waiting for bottom pose"
         self._clear_samples()
 
     def _clear_samples(self):
@@ -1475,6 +1476,7 @@ class Crunch(BaseExercise):
         rows = [r for r in self.tech_reference_frames if now - r[0] <= 0.8]
         self.tech_reference = {}
         self.tech_reference_frames.clear()
+        self.head_reference_status = "not enough stable bottom frames"
         if len(rows) < 5 or rows[-1][0] - rows[0][0] < 0.12:
             return
         scale = median(r[3] for r in rows)
@@ -1488,9 +1490,17 @@ class Crunch(BaseExercise):
         hip = stable_point([r[1] for r in rows])
         ankle = stable_point([r[2] for r in rows if r[2] is not None])
         heads = [r[4] for r in rows if r[4] is not None]
-        self.tech_reference = {"scale": scale, "hip": hip, "ankle": ankle,
-                               "head": median(heads) if len(heads) >= 5 and len(heads) / len(rows) >= 0.6
-                               and max(heads) - min(heads) <= 20 else None}
+        # A single landmark spike must not invalidate an otherwise stable head reference.
+        head0 = None
+        self.head_reference_status = "head visibility insufficient"
+        if len(heads) >= 5 and len(heads) / len(rows) >= 0.6:
+            center = median(heads)
+            inliers = [v for v in heads if abs(v - center) <= 10.0]
+            self.head_reference_status = "head reference unstable"
+            if len(inliers) >= 5 and len(inliers) / len(rows) >= 0.6:
+                head0 = median(inliers)
+                self.head_reference_status = "OK"
+        self.tech_reference = {"scale": scale, "hip": hip, "ankle": ankle, "head": head0}
 
     def _sample_checks(self, candidate, now):
         _, _, _, hip, _, _, _, ankle = candidate
@@ -1504,11 +1514,12 @@ class Crunch(BaseExercise):
                 vals["Hip lift"] = 100 * max(0., min(h0[1] - hip[1],
                     (h0[1] - a0[1]) - (hip[1] - ankle[1]))) / scale
         low_phase = self.rise is not None and self.RETURN_DELTA < self.rise <= self.HEAD_LOW_RISE
-        if low_phase and head0 is not None:
+        if low_phase:
             align = self._head_alignment(candidate)
             if align is not None:
                 vals["Head low angle"] = align
-                vals["Head delta"] = head0 - align
+                if head0 is not None:
+                    vals["Head delta"] = head0 - align
         filtered = {}
         for name, hist in self.check_history.items():
             if name.startswith("Head") and not low_phase:
@@ -1603,8 +1614,12 @@ class Crunch(BaseExercise):
                 self.current_errors.append(message)
         height_known = self.peak >= self.target_rise or not self.rep_missing
         self._record_rep_quality(before, height_known and all(enough.values()))
-        if self.current_errors and self.peak >= self.target_rise:
+        if self.last_rep_quality == "incorrect" and self.peak >= self.target_rise:
+            self.status = "Rep counted - correct your technique"
+        elif self.last_rep_quality == "correct":
             self.status = "Rep counted - correct technique"
+        elif self.last_rep_quality == "unassessed":
+            self.status = "Rep counted - technique not fully assessed"
 
     @property
     def target_rise(self):
@@ -2296,7 +2311,15 @@ class ReverseLunge(BaseExercise):
     CONFIRM_FRAMES = 2
     MAX_GAP = 1.5
     LOSS_GRACE = 0.65
+    PARTIAL_LOSS_GRACE = 2.5
     MIN_MOVEMENT_TIME = 0.25
+    LEAN_LIMIT = 25.0
+    BACK_KNEE_LIMIT = 115.0
+    POSTURE_VERSION = "revlunge-posture-v3"
+    POSTURE_MIN_FILTERED = 3
+    POSTURE_MIN_COVERAGE = 0.60
+    POSTURE_MIN_VIOLATIONS = 3
+    BOTTOM_WINDOW = 15.0
     # Кадр зеркалируется до MediaPipe (как в SidePlank).
     SIDES = {"left": (24, 26, 28, 12, 30, 32),
              "right": (23, 25, 27, 11, 29, 31)}
@@ -2330,10 +2353,18 @@ class ReverseLunge(BaseExercise):
         self._diagnostics = []
         self.base_feet = None
         self.back_side = None
+        self.facing = None
+        self.direction_history = deque(maxlen=5)
+        self.full_missing_since = None
+        self.rep_has_gap = False
+        self.step_has_gap = False
 
-    def tracking_missing(self, workout_time, reason="Pose missing"):
+    def tracking_missing(self, workout_time, reason="Pose missing", partial=False):
         if self.stage in ("going_down", "down"):
             self._diagnostics.append((None, None, None))
+            self.rep_has_gap = True
+        elif self.stage == "up":
+            self.step_has_gap = True
         self.current_errors = []
         self.raw_angle = None
         self.angle_history.clear()
@@ -2341,11 +2372,20 @@ class ReverseLunge(BaseExercise):
         self.pending_stage = None
         if self.invalid_since is None:
             self.invalid_since = workout_time
-        if (workout_time - self.invalid_since >= self.LOSS_GRACE or
-                (self.last_time is not None and workout_time - self.last_time > self.MAX_GAP)):
+        if partial:
+            self.full_missing_since = None
+        elif self.full_missing_since is None:
+            self.full_missing_since = workout_time
+        if (workout_time - self.invalid_since >= self.PARTIAL_LOSS_GRACE or
+                (self.full_missing_since is not None and
+                 workout_time - self.full_missing_since >= self.LOSS_GRACE) or
+                (self.last_time is not None and not 0 <= workout_time - self.last_time <= self.MAX_GAP)):
             self.tracking_lost()
             self.invalid_since = workout_time
-        self.status = reason + " - paused"
+            self.full_missing_since = None if partial else workout_time
+        self.last_time = workout_time
+        self.direction_history.clear()
+        self.status = reason + (" - keeping calibration" if self.stage != "waiting" else " - paused")
 
     def _confirmed(self, target):
         if target is None:
@@ -2359,10 +2399,73 @@ class ReverseLunge(BaseExercise):
             self.pending_frames += 1
         return self.pending_frames >= self.CONFIRM_FRAMES
 
+    def _evaluate_posture(self, workout_time):
+        # Покрытие считаем по исходным достоверным кадрам, а не по
+        # количеству окон медианы: два края теряются при фильтрации.
+        rows = self._diagnostics
+        bottom = self.min_angle + self.BOTTOM_WINDOW
+        near_bottom = lambda row: row[0] is not None and row[0] <= bottom
+        back_frames = sum(near_bottom(row) or row[0] is None for row in rows)
+        back_valid = sum(near_bottom(row) and row[1] is not None for row in rows)
+        lean_valid = sum(row[2] is not None for row in rows)
+        back_values, lean_values = [], []
+        for i in range(1, len(rows) - 1):
+            window = rows[i-1:i+2]
+            if near_bottom(rows[i]) and all(row[1] is not None for row in window):
+                back_values.append((i, median(row[1] for row in window)))
+            if all(row[2] is not None for row in window):
+                lean_values.append((i, median(row[2] for row in window)))
+        self.last_back_angle = median(v for _, v in back_values) if back_values else None
+        self.last_lean = max(v for _, v in lean_values) if lean_values else None
+        self.last_posture = {
+            "Back knee": {"value": self.last_back_angle, "frames": back_frames,
+                          "valid": back_valid, "filtered": len(back_values)},
+            "Lean": {"value": self.last_lean, "frames": len(rows),
+                     "valid": lean_valid, "filtered": len(lean_values)},
+        }
+        self.posture_events = []
+        checks_complete = True
+        for name, values, limit, code, message in (
+                ("Back knee", back_values, self.BACK_KNEE_LIMIT,
+                 "revlunge_back_knee_not_bent", "Bend back knee"),
+                ("Lean", lean_values, self.LEAN_LIMIT,
+                 "revlunge_excessive_lean", "Keep torso more upright")):
+            stats = self.last_posture[name]
+            coverage = stats["valid"] / stats["frames"] if stats["frames"] else 0.0
+            enough = (stats["filtered"] >= self.POSTURE_MIN_FILTERED and
+                      coverage >= self.POSTURE_MIN_COVERAGE)
+            run = longest = 0
+            previous = None
+            for i, v in values:
+                if v > limit:
+                    run = run + 1 if previous is not None and i == previous + 1 else 1
+                    longest = max(longest, run)
+                    previous = i
+                else:
+                    run, previous = 0, None
+            # Подтвержденная серия нарушений не исчезает из-за пропусков
+            # в другой части повтора. Для заднего колена дополнительно
+            # требуется превышение медианы всей окрестности нижней точки.
+            violation = (longest >= self.POSTURE_MIN_VIOLATIONS and
+                         stats["value"] is not None and stats["value"] > limit)
+            if violation:
+                self.log_error(code, workout_time)
+                self.current_errors.append(message)
+                self.posture_events.append((code, stats["value"], limit))
+                verdict = "error"
+            elif enough and (name == "Lean" or stats["value"] <= limit):
+                verdict = "ok"
+            else:
+                verdict = "unassessed"
+            stats.update(coverage=coverage, violation_run=longest, verdict=verdict)
+            checks_complete = checks_complete and verdict != "unassessed"
+        return checks_complete
+
     def process(self, landmarks, workout_time, aspect_ratio=1.0):
         self.current_errors = []
         if ((self.last_time is not None and not 0 <= workout_time - self.last_time <= self.MAX_GAP)
-                or (self.invalid_since is not None and workout_time - self.invalid_since >= self.LOSS_GRACE)):
+                or (self.invalid_since is not None and workout_time - self.invalid_since >= self.PARTIAL_LOSS_GRACE)
+                or (self.full_missing_since is not None and workout_time - self.full_missing_since >= self.LOSS_GRACE)):
             self.tracking_lost()
 
         def point(i):
@@ -2392,20 +2495,35 @@ class ReverseLunge(BaseExercise):
                 math.atan2(abs(shoulder[0]-hip[0]), hip[1]-shoulder[1]))
             legs[side] = (angle, ankle, thigh+shin, lean)
         if len(legs) != 2:
-            self.tracking_missing(workout_time, "Both legs must be visible")
+            self.tracking_missing(workout_time, "Both legs must be visible", partial=bool(legs))
             return None
         self.last_time = workout_time
-        self.invalid_since = None
+        self.invalid_since = self.full_missing_since = None
         feet = {s: v[1][0] for s, v in legs.items()}
         scale = max(v[2] for v in legs.values())
         dx = feet['left'] - feet['right']
         together = abs(dx) <= .20 * scale
         straight = all(v[0] >= self.FINISH_ANGLE for v in legs.values())
-        direction = directions[0] if directions and len(set(directions)) == 1 else None
+        observed_direction = directions[0] if directions and len(set(directions)) == 1 else None
+        # Направление фиксируем только в устойчивой исходной позе.
+        # В процессе шага пятка/носок могут перекрываться или менять проекцию.
+        if self.stage in ('waiting', 'up') and together and straight:
+            self.direction_history.append(observed_direction)
+            history = list(self.direction_history)
+            if self.facing is None:
+                if len(history) >= self.STANDING_FRAMES and observed_direction is not None and all(
+                        d == observed_direction for d in history[-self.STANDING_FRAMES:]):
+                    self.facing = observed_direction
+            elif len(history) == self.direction_history.maxlen and observed_direction is not None and all(
+                    d == observed_direction for d in history):
+                self.facing = observed_direction
+        else:
+            self.direction_history.clear()
+        direction = self.facing
         if self.stage == 'waiting':
-            self.standing_frames = self.standing_frames + 1 if together and straight and direction else 0
+            self.standing_frames = self.standing_frames + 1 if together and straight else 0
             self.status = 'Stand tall with feet together'
-            if self.standing_frames >= self.STANDING_FRAMES:
+            if self.standing_frames >= self.STANDING_FRAMES and direction is not None and together and straight:
                 self.stage = 'up'
                 self.base_feet = feet.copy()
                 self.status = 'Ready - step backward'
@@ -2414,6 +2532,7 @@ class ReverseLunge(BaseExercise):
             self.status = 'Ready - step backward'
             if together and straight:
                 self.base_feet = feet.copy()
+                self.step_has_gap = False
                 self.side = self.back_side = None
                 self.angle_history.clear()
                 self._confirmed(None)
@@ -2442,6 +2561,7 @@ class ReverseLunge(BaseExercise):
             self.stage = 'going_down'
             self._confirmed(None)
             self.rep_started = workout_time
+            self.rep_has_gap = self.step_has_gap
             self.min_angle = angle
             self.raw_min_angle = self.raw_angle
             self._diagnostics = []
@@ -2466,27 +2586,27 @@ class ReverseLunge(BaseExercise):
                 if self.stage == 'down':
                     self.correct_counter += 1
                     self.status = 'Rep counted - depth OK'
+                elif self.rep_has_gap:
+                    self.status = 'Rep counted - depth unassessed (tracking gap)'
                 else:
                     self.log_error('revlunge_not_deep_enough', workout_time)
                     self.current_errors.append('Too shallow')
                     self.status = 'Rep counted - too shallow'
-                rows = self._diagnostics
-                back_values, lean_values = [], []
-                for i in range(1, len(rows)-1):
-                    window = rows[i-1:i+2]
-                    if rows[i][0] is not None and rows[i][0] <= self.min_angle+10 and all(r[1] is not None for r in window):
-                        back_values.append(median(r[1] for r in window))
-                    if all(r[2] is not None for r in window):
-                        lean_values.append(median(r[2] for r in window))
-                self.last_back_angle = median(back_values) if back_values else None
-                self.last_lean = max(lean_values) if lean_values else None
-                # На первом этапе техника корпуса/заднего колена только измеряется.
-                self._record_rep_quality(before, checks_complete=False)
+                posture_complete = self._evaluate_posture(workout_time)
+                depth_complete = self.stage == 'down' or not self.rep_has_gap
+                self._record_rep_quality(before, checks_complete=(depth_complete and posture_complete and not self.rep_has_gap))
+                if self.last_rep_quality == 'incorrect':
+                    self.status = 'Rep counted - ' + ', '.join(self.current_errors)
+                elif self.last_rep_quality == 'correct':
+                    self.status = 'Rep counted - correct technique'
+                else:
+                    self.status = 'Rep counted - insufficient data'
             self.stage = 'up'
             self._confirmed(None)
             self.rep_started = None
             self._diagnostics = []
             self.base_feet = feet.copy()
+            self.step_has_gap = False
             self.side = self.back_side = None
             self.angle_history.clear()
         return angle
