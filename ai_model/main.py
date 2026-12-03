@@ -108,6 +108,12 @@ if isinstance(exercise, CalfRaise):
     print(f"[CalfRaise] main={expected} exercises={actual}", flush=True)
     if actual != expected:
         raise SystemExit("CalfRaise: replace both main.py and exercises.py with matching versions")
+if isinstance(exercise, LateralRaise):
+    expected = "lateralraise-shrug-v5"
+    actual = getattr(exercise, "VERSION", "unknown")
+    print(f"[LateralRaise] main={expected} exercises={actual}", flush=True)
+    if actual != expected:
+        raise SystemExit("LateralRaise: replace both main.py and exercises.py with matching versions")
 if isinstance(exercise, Squat):
     exercise.posture_enabled = "--no-posture" not in sys.argv
 
@@ -137,6 +143,8 @@ squat_warning_until = 0.0
 last_reported_rep = 0
 bridge_warning_until = 0.0
 bridge_warnings = []
+lateral_last_state = None
+lateral_last_debug = -2.0
 reverse_last_state = None
 reverse_last_debug = -1.0
 crunch_last_stage = None
@@ -376,6 +384,17 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 smoothed_landmarks.clear()
                 cv2.putText(frame, exercise.status, (10, 110),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+            elif isinstance(exercise, LateralRaise):
+                debug_time = time.monotonic() - training_start_time
+                exercise.tracking_missing(debug_time)
+                smoothed_landmarks.clear()
+                cv2.putText(frame, exercise.status, (10, 145),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+                state = (exercise.stage, exercise.status, exercise.counter)
+                if state != lateral_last_state or debug_time - lateral_last_debug >= 1.0:
+                    print(f"[Разведение гантелей] t={debug_time:.1f} stage={exercise.stage} "
+                          f"Pose=N/A count={exercise.counter} status={exercise.status}", flush=True)
+                    lateral_last_state, lateral_last_debug = state, debug_time
             elif isinstance(exercise, (PushUp, Lunge, GluteBridge, Crunch, ReverseLunge, CalfRaise)):
                 exercise.tracking_missing(time.monotonic() - training_start_time)
                 smoothed_landmarks.clear()
@@ -714,6 +733,66 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                           f"(порог {exercise.TARGET_THRESHOLD * 100:.1f}%), "
                           f"высота ОК: {exercise.correct_counter}; ошибок: {exercise.errors}; "
                           f"оценка: {REP_QUALITY_LABELS[exercise.last_rep_quality]}", flush=True)
+            elif isinstance(exercise, LateralRaise):
+                before = exercise.counter
+                h, w = frame.shape[:2]
+                world = getattr(result, "pose_world_landmarks", None)
+                angle = exercise.process(raw_landmarks, current_workout_time, aspect_ratio=w / h,
+                                         world_landmarks=world[0] if world else None)
+                if angle is None:
+                    smoothed_landmarks.clear()
+                def lateral_text(side):
+                    row = exercise.details.get(side)
+                    return "N/A" if row is None else f"{row[0]:.1f} / wrist={row[1]*100:+.1f}% / elbow={row[2]:.1f} F={row[3]:+.2f} S={row[4]:+.2f}"
+                left, right = lateral_text("left"), lateral_text("right")
+                state = (exercise.stage, exercise.status, exercise.counter)
+                if state != lateral_last_state or current_workout_time - lateral_last_debug >= 1.0:
+                    print(f"[Разведение гантелей] t={current_workout_time:.1f} stage={exercise.stage} "
+                          f"L={left} R={right} count={exercise.counter} status={exercise.status}", flush=True)
+                    lateral_last_state, lateral_last_debug = state, current_workout_time
+                for y, text in ((110, f"L: {left}"), (145, f"R: {right}"), (180, exercise.status)):
+                    cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
+                if exercise.counter > before:
+                    d = exercise.last_rep
+                    print(f"[Фазы {exercise.counter}] front={d['front_seen']} side={d['side_seen']} "
+                          f"front_height={d['front_height']} side_height={d['side_height']} "
+                          f"side_before_front={d['side_before_front']} transition_low={d['transition_low']}", flush=True)
+                    print(f"[Оценка высоты {exercise.counter}] maxL={d['peak']['left']:.1f}° "
+                          f"maxR={d['peak']['right']:.1f}° target={exercise.TARGET_ANGLE:.1f}° "
+                          f"wristL={d['wrist']['left']*100:+.1f}% wristR={d['wrist']['right']*100:+.1f}% "
+                          f"elbowMinL={d['elbow']['left']:.1f}° elbowMinR={d['elbow']['right']:.1f}° "
+                          f"valid={d['valid']}/{d['frames']} missing={d['missing']} "
+                          f"duration={d['duration']:.2f}s verdict={d['phase_verdict']}", flush=True)
+                    def tech_value(key, scale=1, unit="°"):
+                        value = d[key]
+                        return "N/A" if value is None else f"{value * scale:.1f}{unit}"
+                    asym = d["technique"]["asymmetry"]
+                    high = d["technique"]["too_high"]
+                    print(f"[Оценка асимметрии {exercise.counter}] diff={tech_value('angle_diff')} "
+                          f"wrist_diff={tech_value('wrist_diff', 100, '%')} "
+                          f"limit={exercise.ASYMMETRY_LIMIT:.1f}° wrist_limit={exercise.WRIST_DIFF_LIMIT*100:.1f}% "
+                          f"active={d['tech_valid']} valid={d['valid']}/{d['frames']} run={asym['run']} verdict={asym['verdict']}", flush=True)
+                    print(f"[Оценка чрезмерной высоты {exercise.counter}] max={tech_value('high_angle')} "
+                          f"wrist_above={tech_value('wrist_above', 100, '%')} "
+                          f"limit={exercise.HIGH_LIMIT:.1f}° wrist_limit={exercise.WRIST_HIGH_LIMIT*100:.1f}% "
+                          f"active={d['tech_valid']} valid={d['valid']}/{d['frames']} run={high['run']} verdict={high['verdict']}", flush=True)
+                    for key, label in (("elbows_bent", "Оценка локтей"), ("shoulders_raised", "Оценка плеч")):
+                        check = d["technique"][key]
+                        def extra_text(side):
+                            x = check["sides"][side]
+                            def fmt(v, scale, unit):
+                                return "N/A" if v is None else f"{v*scale:.1f}{unit}"
+                            if key == "elbows_bent":
+                                value = "min=" + fmt(x["extreme"], 1, "°")
+                            else:
+                                value = "gap_drop=" + fmt(x["extreme"], 100, "%") + " rise=" + fmt(x["rise"], 100, "%")
+                            return f"{value} valid={x['valid']}/{x['eligible']} run={x['longest']}"
+                        limits = (f"gap_limit={exercise.SHRUG_GAP_DROP*100:.1f}% rise_limit={exercise.SHRUG_SHOULDER_RISE*100:.1f}% "
+                                  if key == "shoulders_raised" else "")
+                        print(f"[{label} {exercise.counter}] L({extra_text('left')}) R({extra_text('right')}) "
+                              f"{limits}refs={','.join(exercise.shrug_reference) or '-'} verdict={check['verdict']}", flush=True)
+                    print(f"Повторение {exercise.counter}: высота ОК: {exercise.correct_counter}; "
+                          f"ошибок: {exercise.errors}; оценка: {REP_QUALITY_LABELS[exercise.last_rep_quality]}", flush=True)
             else:
                 angle = exercise.process(smoothed_list, current_workout_time)
 
@@ -785,6 +864,11 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 lift_text = "N/A" if exercise.current_lift is None else f"{exercise.current_lift * 100:.1f}%"
                 cv2.putText(frame, f"Lift: {lift_text} | {exercise.stage}", (10, 70),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 0), 2)
+            elif isinstance(exercise, LateralRaise):
+                cv2.putText(frame, f"Reps: {exercise.counter} | Height OK: {exercise.correct_counter}",
+                            (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.70, (0, 255, 0), 2)
+                cv2.putText(frame, f"Bad: {exercise.incorrect_reps} N/A: {exercise.unassessed_reps} Err: {exercise.errors}",
+                            (10, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.53, (0, 255, 0), 2)
             else:
                 cv2.putText(frame, f"{ex_name}: {exercise.counter}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
 
@@ -852,6 +936,18 @@ cv2.destroyAllWindows()
 print("\n--- ТРЕНИРОВКА ЗАВЕРШЕНА ---")
 print(f"Упражнение: {ex_name}")
 print(f"Повторений / секунд: {exercise.counter}")
+if isinstance(exercise, LateralRaise):
+    print(f"Повторений с достаточной высотой рук: {exercise.correct_counter}")
+    print(f"Ошибок недостаточной высоты: {exercise.error_stats.get('lateralraise_not_high_enough', {}).get('count', 0)}")
+    print(f"Ошибок последовательности: {exercise.error_stats.get('lateralraise_incomplete_sequence', {}).get('count', 0)}")
+    print(f"Ошибок асимметрии рук: {exercise.error_stats.get('lateralraise_asymmetry', {}).get('count', 0)}")
+    print(f"Ошибок чрезмерной высоты рук: {exercise.error_stats.get('lateralraise_too_high', {}).get('count', 0)}")
+    print(f"Ошибок сильного сгибания локтей: {exercise.error_stats.get('lateralraise_elbows_bent', {}).get('count', 0)}")
+    print(f"Ошибок поднятия плеч: {exercise.error_stats.get('lateralraise_shoulders_raised', {}).get('count', 0)}")
+    print(f"Повторений без зарегистрированных ошибок: {exercise.correct_reps}")
+    print(f"Повторений с ошибками: {exercise.incorrect_reps}")
+    print(f"Повторений с недостаточными данными: {exercise.unassessed_reps}")
+    print("Этап 3: проверяются фазы, высота, симметрия, локти и поднятие плеч.")
 if isinstance(exercise, CalfRaise):
     print(f"Повторений с достаточной высотой подъёма: {exercise.correct_counter}")
     print(f"Ошибок недостаточной высоты подъёма: {exercise.error_stats.get('calfraise_not_high_enough', {}).get('count', 0)}")
