@@ -3639,13 +3639,11 @@ class LateralRaise(BaseExercise):
 
 class LegRaise(BaseExercise):
     """Supine leg raise, side view. Count and height preserved; independent posture checks on tracked side."""
-    VERSION = "legraise-reference-v4"
+    VERSION = "legraise-final-v5"
     KNEE_LIMIT = 150.0
-    HEEL_CLEARANCE = .025  # fraction of calibrated hip-to-ankle length
     PELVIS_RISE = .10  # fraction of calibrated torso length
     PELVIS_SHOULDER_X = .18
     PELVIS_SHOULDER_Y = .10
-    FLOOR_SHOULDER_Y = .15
     REFERENCE_HIP_X = .20
     POSTURE_CONFIRM = 3
     POSTURE_MIN_FILTERED = 5
@@ -3653,12 +3651,11 @@ class LegRaise(BaseExercise):
     CALIBRATION_FRAMES = 10
     HEEL_IDS = {"left": 29, "right": 30}
     POSTURE_CODES = {"knee": ("legraise_knees_bent", "Keep knees nearly straight"),
-                     "heel": ("legraise_heels_touch_floor", "Keep heels off floor"),
                      "pelvis": ("legraise_lower_back_lift", "Keep pelvis down")}
     SIDES = {"left": (11, 23, 25, 27), "right": (12, 24, 26, 28)}
     VISIBILITY = .45
     START_ANGLE = 35.0
-    RETURN_ANGLE = 25.0  # hover above floor, no contact required
+    RETURN_ANGLE = 25.0  # floor contact allowed, not required
     MIN_ATTEMPT_ANGLE = 40.0
     TARGET_ANGLE = 80.0
     MAX_TORSO_TILT = 25.0
@@ -3753,7 +3750,7 @@ class LegRaise(BaseExercise):
     def _new_posture():
         return {key: {"frames": 0, "filtered": 0, "run": 0, "longest": 0,
                       "extreme": None, "confirmed_sec": None, "rejects": {}, "history": deque(maxlen=3)}
-                for key in ("knee", "heel", "pelvis")}
+                for key in ("knee", "pelvis")}
 
     def _init_posture(self):
         self.reference = None
@@ -3818,19 +3815,11 @@ class LegRaise(BaseExercise):
             return "hip_shift"
         if not .80*scale <= row["torso"] <= 1.20*scale:
             return "torso_scale"
-        # The floor stays fixed in a stationary camera. Horizontal shoulder
-        # movement alone does not invalidate heel clearance.
         dy = abs(row["sh"][1]-ref["sh"][1])/scale
-        if key == "heel":
-            if row["heel"] is None:
-                return "heel_hidden"
-            if dy > self.FLOOR_SHOULDER_Y:
-                return "shoulder_y"
-        else:
-            if dy > self.PELVIS_SHOULDER_Y:
-                return "shoulder_y"
-            if abs(row["sh"][0]-ref["sh"][0]) > self.PELVIS_SHOULDER_X*scale:
-                return "shoulder_x"
+        if dy > self.PELVIS_SHOULDER_Y:
+            return "shoulder_y"
+        if abs(row["sh"][0]-ref["sh"][0]) > self.PELVIS_SHOULDER_X*scale:
+            return "shoulder_x"
         return None
 
     @staticmethod
@@ -3838,16 +3827,9 @@ class LegRaise(BaseExercise):
         if reason is not None:
             stats["rejects"][reason] = stats["rejects"].get(reason, 0) + 1
 
-    def _collect_posture(self, checks, row, workout_time, lower=False, heel_only=False):
+    def _collect_posture(self, checks, row, workout_time, lower=False):
         ref = self.reference
-        if lower:
-            reason = self._reference_reject(row, "heel")
-            self._reject_sample(checks["heel"], reason)
-            value = (ref["floor"] - row["heel"][1])/ref["leg"] if reason is None else None
-            self._posture_sample(checks["heel"], value, self.HEEL_CLEARANCE, True, workout_time)
-            if heel_only:
-                return
-        else:
+        if not lower:
             self._posture_sample(checks["knee"], row["knee"], self.KNEE_LIMIT-1e-8, True, workout_time)
         # Retain both absolute and relative hip rise tests. A whole-body
         # translation is not evidence of pelvic lift.
@@ -3878,8 +3860,6 @@ class LegRaise(BaseExercise):
         result = {}
         for key, stats in checks.items():
             verdict = self._posture_verdict(stats)
-            if interrupted and key == "heel" and verdict == "correct":
-                verdict = "unassessed"
             result[key] = {k: v for k,v in stats.items() if k != "history"}
             result[key]["verdict"] = verdict
             if verdict == "incorrect":
@@ -3902,8 +3882,7 @@ class LegRaise(BaseExercise):
         self._posture_gap(self.posture)
         if self.pending_quality is not None:
             self._posture_gap(self.pending_quality["checks"])
-            for key in ("heel", "pelvis"):
-                self.pending_quality["checks"][key]["frames"] += 1
+            self.pending_quality["checks"]["pelvis"]["frames"] += 1
         self.pending = self.top_run = 0
         if self.rep_start is not None:
             self.rep_frames += 1
@@ -4023,114 +4002,893 @@ class LegRaise(BaseExercise):
                 self.pending_quality = {"number": self.counter, "checks": self.posture,
                                         "height": verdict, "errors_before": before,
                                         "time": workout_time, "calibrated": self.reference is not None}
-                self._collect_posture(self.posture, row, workout_time, lower=True, heel_only=True)
             self._clear_rep()
         return a
 
 class MountainClimber(BaseExercise):
-    """Альпинист — считаем подтягивания колена к груди."""
+    """Cross-body mountain climber: v6 counting with independent technique assessment."""
+    VERSION = "mountainclimber-technique-v7"
+    # Anatomical landmark IDs (input image in main is mirrored before inference).
+    SIDES = {"left": (11, 23, 25, 27, 13), "right": (12, 24, 26, 28, 14)}
+    VISIBILITY = .30
+    WORLD_VISIBILITY = .45
+    READY_OCCLUSION_GRACE = 3.0
+    ACTIVE_OCCLUSION_GRACE = 1.2
+    START_HIP = 140.0
+    START_KNEE = 145.0
+    RETURN_ANGLE = 150.0
+    MIN_HIP = 115.0
+    START_ADVANCE = .30
+    DOMINANCE = .18
+    SINGLE_SIDE_HIP = 105.0
+    MIN_KNEE = 125.0
+    MAX_TORSO_TILT = 45.0
+    MIN_DURATION = .20
+    LOSS_GRACE = .65
+    CONFIRM = 2
+    PARTIAL_START_HIP = 100.0
+    PARTIAL_START_ADVANCE = .45
+    PARTIAL_RETURN_HIP = 160.0
+    PARTIAL_RETURN_ADVANCE = .15
+    PARTIAL_REST_FORWARD = -.30
+    FULL_RETURN_RESCUE_HIP = 140.0
+    FULL_RETURN_RESCUE_ADVANCE = .15
+
+    # Technique thresholds are experimental; none are used by the counter.
+    DEPTH_HIP = 80.0
+    DEPTH_ADVANCE = .60
+    CROSS_MARGIN = .08
+    CROSS_GOOD = -.05
+    CROSS_BAD = -.15
+    HIP_OFFSET_LIMIT = .12
+    TECH_VISIBILITY = .45
+    TECH_MIN = 3
+    TECH_COVERAGE = .60
+    ERROR_CODES = {
+        "depth": "mountainclimber_not_deep_enough",
+        "cross": "mountainclimber_not_crossed",
+        "high": "mountainclimber_hips_too_high",
+        "low": "mountainclimber_hips_sagging",
+    }
+    WARNINGS = {
+        "depth": "Pull knee closer",
+        "cross": "Knee toward opposite elbow",
+        "high": "Lower hips",
+        "low": "Raise hips slightly",
+    }
+
     def __init__(self):
         super().__init__()
-        self.prev_knee_up = False
-        self.error_just_counted = False
+        self._initialize()
 
-    def process(self, landmarks, workout_time):
-        r_hip = [landmarks[24].x, landmarks[24].y]
-        r_knee = [landmarks[26].x, landmarks[26].y]
-        r_ankle = [landmarks[28].x, landmarks[28].y]
-        l_hip = [landmarks[23].x, landmarks[23].y]
-        l_knee = [landmarks[25].x, landmarks[25].y]
-        l_ankle = [landmarks[27].x, landmarks[27].y]
+    def reset(self):
+        super().reset()
+        self._initialize()
 
-        angle_r = calculate_angle(r_hip, r_knee, r_ankle)
-        angle_l = calculate_angle(l_hip, l_knee, l_ankle)
-        min_angle = min(angle_r, angle_l)
+    def _initialize(self):
+        self.legs = {s: self._new_leg() for s in self.SIDES}
+        self.side_counts = dict.fromkeys(self.SIDES, 0)
+        self.same_side_repeats = 0
+        self.last_side = None
+        self.active_side = None
+        self.last_rep = None
+        self.completed = []
+        self.discarded = 0
+        self.details = {}
+        self.rejects = {}
+        self.world_rejects = {}
+        self.stage = "waiting"
+        self.status = "Start in plank - show both legs"
 
+    @staticmethod
+    def _new_leg():
+        return {"stage": "waiting", "history": deque(maxlen=3), "run": 0,
+                "last_valid": None, "start": None, "frames": 0, "valid": 0,
+                "missing": False, "hip_min": 180., "knee_min": 180.,
+                "world_valid": 0, "best": None, "cross_max": None,
+                "reference": None, "advance_max": 0., "reference_source": None,
+                "partial_frames": 0, "partial_drive": False, "knee_valid": 0,
+                "tech_samples": []}
+
+    @staticmethod
+    def _sub(a, b):
+        return tuple(x-y for x,y in zip(a,b))
+
+    @staticmethod
+    def _dot(a,b):
+        return sum(x*y for x,y in zip(a,b))
+
+    @classmethod
+    def _angle(cls,a,b,c):
+        u,v = cls._sub(a,b), cls._sub(c,b)
+        n = math.sqrt(cls._dot(u,u)*cls._dot(v,v))
+        if n < 1e-9:
+            return None
+        return math.degrees(math.acos(max(-1.,min(1.,cls._dot(u,v)/n))))
+
+    @classmethod
+    def _point(cls, landmarks, i, aspect, visibility=None):
+        if landmarks is None or i >= len(landmarks):
+            return None
+        p = landmarks[i]
+        if p is None or not (math.isfinite(p.x) and math.isfinite(p.y)
+                and 0 <= p.x <= 1 and 0 <= p.y <= 1
+                and (getattr(p,"visibility",0) or 0) >= (cls.VISIBILITY if visibility is None else visibility)):
+            return None
+        return (p.x*aspect,p.y)
+
+    def _measure(self, landmarks, side, aspect):
+        ids = self.SIDES[side]
+        sh,hip,knee,ankle = [self._point(landmarks,i,aspect) for i in ids[:4]]
+        if any(p is None for p in (sh,hip,knee)):
+            return None
+        torso = math.dist(sh,hip)
+        if torso < .035 or math.dist(hip,knee) < .025:
+            return None
+        tilt = math.degrees(math.atan2(abs(sh[1]-hip[1]),abs(sh[0]-hip[0])))
+        a = self._angle(sh,hip,knee)
+        b = self._angle(hip,knee,ankle) if ankle is not None and math.dist(knee,ankle) >= .025 else None
+        if a is None:
+            return None
+        # Forward knee position along the torso axis, relative to its own hip.
+        forward = self._dot(self._sub(knee, hip), self._sub(sh, hip)) / (torso * torso)
+        return {"hip": a,"knee": b,"tilt": tilt,"forward":forward}
+
+    def _cross(self, landmarks, world, side, aspect):
+        # World distances are diagnostics, never a prerequisite for counting.
+        ids = (11,12,23,24,13,14,self.SIDES[side][2])
+        if world is None:
+            self.world_rejects[side] = "world_missing"
+            return None
+        pts = []
+        for i in ids:
+            if self._point(landmarks,i,aspect,self.WORLD_VISIBILITY) is None:
+                names = {11:"L_shoulder",12:"R_shoulder",23:"L_hip",24:"R_hip",13:"L_elbow",14:"R_elbow",25:"L_knee",26:"R_knee"}
+                p = landmarks[i] if landmarks is not None and i < len(landmarks) else None
+                self.world_rejects[side] = f"{names[i]}:{getattr(p, 'visibility', 0) or 0:.2f}"
+                return None
+            if i >= len(world) or world[i] is None:
+                self.world_rejects[side] = f"world_point_{i}"
+                return None
+            p = world[i]
+            q = (p.x,p.y,p.z)
+            if not all(math.isfinite(v) for v in q):
+                self.world_rejects[side] = f"world_nonfinite_{i}"
+                return None
+            pts.append(q)
+        sl,sr,hl,hr,el,er,k = pts
+        mid = lambda a,b: tuple((x+y)/2 for x,y in zip(a,b))
+        h,s = mid(hl,hr),mid(sl,sr)
+        torso = math.dist(h,s)
+        if torso < .10:
+            self.world_rejects[side] = "world_torso_geometry"
+            return None
+        axis = tuple(v/torso for v in self._sub(s,h))
+        lateral = self._sub(sr,sl)
+        along = self._dot(lateral,axis)
+        lateral = tuple(v-along*a for v,a in zip(lateral,axis))
+        width = math.sqrt(self._dot(lateral,lateral))
+        if width < .08:
+            self.world_rejects[side] = "world_shoulder_geometry"
+            return None
+        lateral = tuple(v/width for v in lateral)
+        # Positive means knee is on the opposite side of the torso midline.
+        cross = self._dot(self._sub(k,h),lateral)/width * (1 if side=="left" else -1)
+        own,opp = (el,er) if side=="left" else (er,el)
+        return {"opposite":math.dist(k,opp)/torso,"same":math.dist(k,own)/torso,
+                "cross":cross}
+
+    def _lose(self, side, now, partial=False):
+        d = self.legs[side]
+        d["history"].clear()
+        d["run"] = 0
+        if d["stage"] == "active":
+            d["missing"] = True
+            d["frames"] += 1
+        if d["last_valid"] is not None and now-d["last_valid"] > self._grace(d, partial):
+            if d["stage"] == "active":
+                self.discarded += 1
+            self.legs[side] = self._new_leg()
+            if self.active_side == side:
+                self.active_side = None
+
+    def _grace(self, d, partial):
+        if not partial:
+            return self.LOSS_GRACE
+        if d["stage"] == "ready":
+            return self.READY_OCCLUSION_GRACE
+        if d["stage"] == "active":
+            return self.ACTIVE_OCCLUSION_GRACE
+        return self.LOSS_GRACE
+
+    def _update_status(self):
+        active = [s for s,d in self.legs.items() if d["stage"]=="active"]
+        if active:
+            self.stage = "active"
+            self.status = "Return leg - alternate sides"
+        elif any(d["stage"]=="ready" for d in self.legs.values()):
+            self.stage = "ready"
+            self.status = "Ready - knee to opposite elbow"
+        else:
+            self.stage = "waiting"
+            self.status = "Start in plank - straighten legs"
+        if not self.details:
+            self.status = "Show shoulder, hip and knee - paused"
+
+    def tracking_missing(self, workout_time):
+        self.completed = []
+        self.details = {}
+        self.rejects = {side: "pose_missing" for side in self.SIDES}
         self.current_errors = []
+        for side in self.SIDES:
+            self._lose(side,workout_time)
+        self._update_status()
 
-        # Колено подтянуто — угол маленький (< 100)
-        knee_up = min_angle < 100
+    def _collect(self,d,hip,knee,cross,advance):
+        d["frames"] += 1
+        d["valid"] += 1
+        d["hip_min"] = min(d["hip_min"],hip)
+        if knee is None:
+            d["partial_frames"] += 1
+            if hip <= self.PARTIAL_START_HIP and advance is not None and advance >= self.PARTIAL_START_ADVANCE:
+                d["partial_drive"] = True
+        else:
+            d["knee_valid"] += 1
+            d["knee_min"] = min(d["knee_min"],knee)
+        if cross is not None:
+            d["world_valid"] += 1
+            if d["best"] is None or cross["opposite"] < d["best"]["opposite"]:
+                d["best"] = dict(cross)
+            d["cross_max"] = cross["cross"] if d["cross_max"] is None else max(d["cross_max"],cross["cross"])
 
-        if knee_up and not self.prev_knee_up:
-            self.counter += 1
-            self.error_just_counted = False # Сброс при новом движении
+    def _hip_offset(self, landmarks, side, aspect):
+        """Signed projected hip offset from supporting shoulder-ankle line.
 
-        self.prev_knee_up = knee_up
+        Positive means above the line. Only use a visible, extended support leg.
+        This is a 2D proxy, not a measurement of true floor clearance.
+        """
+        sh,h,k,a = [self._point(landmarks,i,aspect,self.TECH_VISIBILITY)
+                    for i in self.SIDES[side][:4]]
+        if any(p is None for p in (sh,h,k,a)):
+            return None
+        torso = math.dist(sh,h)
+        if torso < .035 or math.dist(h,k) < .025 or math.dist(k,a) < .025:
+            return None
+        knee = self._angle(h,k,a)
+        if knee is None or knee < 150:
+            return None
+        dx,dy = self._sub(a,sh)
+        length = math.hypot(dx,dy)
+        if length < 1.2*torso or abs(dx) < .65*length:
+            return None
+        hx,hy = self._sub(h,sh)
+        along = (hx*dx+hy*dy)/(length*length)
+        if not .12 <= along <= .85:
+            return None
+        return (dy*hx-dx*hy)*(1 if dx>0 else -1)/(length*torso)
 
-        error_happened = False
-        # Проверка: таз не должен задираться
-        if r_hip[1] < r_knee[1] - 0.05:
-            self.current_errors.append("Опустите таз")
-            if not self.error_just_counted:
-                self.log_error("hips_too_high", workout_time)
-                self.error_just_counted = True
-                error_happened = True
+    def _collect_tech(self,d,side,hip,advance,cross,landmarks,aspect):
+        support = "right" if side=="left" else "left"
+        # Samples are tagged with frame numbers so gaps cannot create runs.
+        d["tech_samples"].append((d["frames"],hip,advance,cross,
+                                  self._hip_offset(landmarks,support,aspect)))
 
-        if not self.current_errors and not error_happened:
-            self.error_just_counted = False
+    @staticmethod
+    def _run(samples,predicate):
+        best=run=0
+        prev=None
+        for frame,value in samples:
+            if prev is None or frame != prev+1:
+                run=0
+            run=run+1 if value is not None and predicate(value) else 0
+            best=max(best,run)
+            prev=frame
+        return best
 
-        return min_angle
+    def _assess_technique(self,d,now):
+        samples=d["tech_samples"]
+        total=d["frames"]
+        def enough(n,den):
+            return den>0 and n>=self.TECH_MIN and n/den>=self.TECH_COVERAGE
+        paired=[(i,(h,a) if a is not None else None) for i,h,a,_,_ in samples]
+        depth_valid=sum(v is not None for _,v in paired)
+        depth_run=self._run(paired,lambda v:v[0]<=self.DEPTH_HIP and v[1]>=self.DEPTH_ADVANCE)
+        # A confirmed deep frame run is sufficient. Absence of depth is not
+        # a violation when the active movement contains tracking gaps.
+        depth=("correct" if depth_run>=self.TECH_MIN else
+               "incorrect" if enough(depth_valid,total) and not d["missing"] else "unassessed")
+        # Judge crossing only around the actual peak, never in the return/plank.
+        peak=[(i,c) for i,h,a,c,_ in samples
+              if a is not None and h<=min(90.,d["hip_min"]+20.) and a>=.60*d["advance_max"]]
+        valid_cross=sum(c is not None for _,c in peak)
+        good_run=self._run(peak,lambda c:c["cross"]>=self.CROSS_GOOD and c["same"]-c["opposite"]>=self.CROSS_MARGIN)
+        bad_run=self._run(peak,lambda c:c["cross"]<=self.CROSS_BAD and c["opposite"]-c["same"]>=self.CROSS_MARGIN)
+        crossing="unassessed"
+        if depth=="correct" and enough(valid_cross,len(peak)):
+            if good_run>=self.TECH_MIN and bad_run<self.TECH_MIN:
+                crossing="correct"
+            elif bad_run>=self.TECH_MIN and good_run<self.TECH_MIN and not d["missing"]:
+                crossing="incorrect"
+        # Median filter the supporting-leg hip line independently of the counter.
+        history=deque(maxlen=3)
+        offsets=[]
+        prev=None
+        for i,_,_,_,v in samples:
+            if prev is None or i!=prev+1 or v is None:
+                history.clear()
+            if v is not None:
+                history.append(v)
+            offsets.append((i,median(history) if len(history)==3 else None))
+            prev=i
+        measured=[v for _,v in offsets if v is not None]
+        high_run=self._run(offsets,lambda v:v>self.HIP_OFFSET_LIMIT)
+        low_run=self._run(offsets,lambda v:v< -self.HIP_OFFSET_LIMIT)
+        def posture(run):
+            if run>=self.TECH_MIN:
+                return "incorrect"
+            return "correct" if enough(len(measured),total) else "unassessed"
+        results={"depth": {"verdict":depth,"valid":depth_valid,"frames":total,"run":depth_run},
+                 "cross": {"verdict":crossing,"valid":valid_cross,"frames":len(peak),"good_run":good_run,"bad_run":bad_run},
+                 "high": {"verdict":posture(high_run),"valid":len(measured),"frames":total,"run":high_run,"value":max(measured) if measured else None},
+                 "low": {"verdict":posture(low_run),"valid":len(measured),"frames":total,"run":low_run,"value":min(measured) if measured else None}}
+        before=self.errors
+        for name,check in results.items():
+            if check["verdict"]=="incorrect":
+                self.log_error(self.ERROR_CODES[name],now)
+                self.current_errors.append(self.WARNINGS[name])
+        self._record_rep_quality(before,all(v["verdict"]=="correct" for v in results.values()))
+        return results
+
+    def process(self, landmarks, workout_time, aspect_ratio=1., world_landmarks=None):
+        self.completed = []
+        self.current_errors = []
+        self.details = {}
+        now = workout_time
+        filtered = {}
+        self.rejects = {}
+        self.world_rejects = {}
+        rows = {side: self._measure(landmarks, side, aspect_ratio) for side in self.SIDES}
+        # Measure both legs before deciding which one owns a repetition.
+        for side in self.SIDES:
+            d = self.legs[side]
+            row = rows[side]
+            other = "right" if side == "left" else "left"
+            partial = rows[other] is not None and rows[other]["tilt"] <= self.MAX_TORSO_TILT
+            if row is None:
+                invalid = [f"{name}:{getattr(landmarks[i], 'visibility', 0):.2f}" if landmarks is not None and i < len(landmarks) and landmarks[i] is not None else name
+                           for name,i in zip(("shoulder","hip","knee","ankle"),self.SIDES[side][:4])
+                           if self._point(landmarks,i,aspect_ratio) is None]
+                self.rejects[side] = ",".join(invalid) or "geometry"
+                self._lose(side,now,partial=partial)
+                continue
+            if d["last_valid"] is not None and now-d["last_valid"] > self._grace(d, partial):
+                self._lose(side,now,partial=partial)
+                d = self.legs[side]
+            d["last_valid"] = now
+            cross = self._cross(landmarks,world_landmarks,side,aspect_ratio)
+            row["cross"] = cross
+            self.details[side] = row
+            if row["tilt"] > self.MAX_TORSO_TILT:
+                if d["stage"] == "active":
+                    self.discarded += 1
+                self.legs[side] = self._new_leg()
+                if self.active_side == side:
+                    self.active_side = None
+                continue
+            d["history"].append((row["hip"],row["knee"],row["forward"]))
+            if len(d["history"]) < 3:
+                if d["stage"] == "active":
+                    d["frames"] += 1
+                continue
+            hip = median(x[0] for x in d["history"])
+            forward = median(x[2] for x in d["history"])
+            knees = [x[1] for x in d["history"] if x[1] is not None]
+            knee = median(knees) if len(knees) >= 2 and row["knee"] is not None else None
+            # Missing ankle is not a missing knee position. Do not invent a knee angle.
+            rescue_return = False
+            if knee is None:
+                # Keep strict initial calibration, but an active movement may
+                # finish at the same hip angle as a full-landmark repetition.
+                # Still require backward knee position and the measured knee
+                # angle (when available), plus consecutive confirmation frames.
+                return_hip = self.RETURN_ANGLE if d["stage"] == "active" else self.PARTIAL_RETURN_HIP
+                straight = (min(hip,row["hip"]) >= return_hip
+                            and max(forward,row["forward"]) <= self.PARTIAL_REST_FORWARD
+                            and (row["knee"] is None or row["knee"] >= self.RETURN_ANGLE)
+                            and (d["reference"] is None or max(forward,row["forward"])-d["reference"] <= self.PARTIAL_RETURN_ADVANCE))
+            else:
+                straight = min(hip,knee,row["hip"],row["knee"]) >= self.RETURN_ANGLE
+                # Projection may leave a straightened support leg below 150 deg
+                # at the hip. Require the knee itself to be straight and back
+                # near its own calibrated position; never use this to calibrate.
+                rescue_return = (not straight and d["stage"] == "active"
+                                 and d["reference_source"] == "own" and d["reference"] is not None
+                                 and min(hip,row["hip"]) >= self.FULL_RETURN_RESCUE_HIP
+                                 and min(knee,row["knee"]) >= self.RETURN_ANGLE
+                                 and max(forward,row["forward"]) <= self.PARTIAL_REST_FORWARD
+                                 and max(forward,row["forward"])-d["reference"] <= self.FULL_RETURN_RESCUE_ADVANCE)
+                straight = straight or rescue_return
+            if d["stage"] == "waiting":
+                d["run"] = d["run"]+1 if straight else 0
+                if d["run"] >= self.CONFIRM:
+                    d["stage"],d["run"],d["reference"] = "ready",0,forward
+                    d["reference_source"] = "own"
+            elif d["stage"] == "ready" and straight:
+                d["reference"] = forward if d["reference_source"] != "own" else .9*d["reference"]+.1*forward
+                d["reference_source"] = "own"
+            advance = None if d["reference"] is None else forward-d["reference"]
+            row["advance"] = advance
+            row["filtered_hip"] = hip
+            row["return_ready"] = straight
+            row["return_rescue"] = rescue_return
+            filtered[side] = (hip,knee,forward,straight,advance,cross)
+
+        # A previously occluded leg may emerge already flexed. Allow a provisional
+        # reference ONLY when the other leg is measured straight and calibrated,
+        # and this leg has a clear forward drive. Still require its own measured
+        # extension to count; never manufacture missing landmarks or alternate by guess.
+        if self.active_side is None:
+            for side, data in list(filtered.items()):
+                d = self.legs[side]
+                other = "right" if side == "left" else "left"
+                rival = filtered.get(other)
+                ref = self.legs[other]
+                hip,knee,forward,straight,advance,cross = data
+                if (d["stage"] == "waiting" and rival is not None and rival[3]
+                        and ref["stage"] == "ready" and ref["reference_source"] == "own"
+                        and hip <= 100 and (knee is None or knee <= 110) and forward >= .10
+                        and forward-rival[2] >= .45 and forward-ref["reference"] >= .45):
+                    d.update(stage="ready",run=0,reference=ref["reference"],reference_source="other")
+                    advance = forward-d["reference"]
+                    self.details[side]["advance"] = advance
+                    filtered[side] = (hip,knee,forward,straight,advance,cross)
+        # Finish the existing owner first. No other leg can count in parallel.
+        owner = self.active_side
+        if owner is not None and owner in filtered:
+            d = self.legs[owner]
+            hip,knee,forward,straight,advance,cross = filtered[owner]
+            self._collect(d,hip,knee,cross,advance)
+            self._collect_tech(d,owner,hip,advance,cross,landmarks,aspect_ratio)
+            if advance is not None:
+                d["advance_max"] = max(d["advance_max"],advance)
+            d["run"] = d["run"]+1 if straight else 0
+            self.details[owner]["return_run"] = d["run"]
+            if d["run"] >= self.CONFIRM:
+                duration = now-d["start"]
+                if (duration >= self.MIN_DURATION and d["hip_min"] <= self.MIN_HIP
+                        and (d["knee_min"] <= self.MIN_KNEE or d["partial_drive"])
+                        and d["advance_max"] >= self.START_ADVANCE):
+                    self.counter += 1
+                    self.side_counts[owner] += 1
+                    repeated = self.last_side == owner
+                    self.same_side_repeats += int(repeated)
+                    self.last_side = owner
+                    self.last_rep = {"number":self.counter,"side":owner,"duration":duration,
+                                     "hip_min":d["hip_min"],"knee_min":d["knee_min"] if d["knee_valid"] else None,
+                                     "partial_frames":d["partial_frames"], "knee_valid":d["knee_valid"],
+                                     "valid":d["valid"],"frames":d["frames"],"missing":d["missing"],
+                                     "world_valid":d["world_valid"],"best":d["best"],
+                                     "cross_max":d["cross_max"],"same_side":repeated,
+                                     "advance_max":d["advance_max"], "reference_source":d["reference_source"]}
+                    self.last_rep["technique"] = self._assess_technique(d,now)
+                    self.last_rep["quality"] = self.last_rep_quality
+                    self.completed.append(self.last_rep)
+                else:
+                    self.discarded += 1
+                new = self._new_leg()
+                new.update(stage="ready",last_valid=now,history=d["history"],reference=d["reference"] if self.details[owner].get("return_rescue") else forward,reference_source="own")
+                self.legs[owner] = new
+                self.active_side = None
+
+        # A support leg can bend, but must not independently start a cycle.
+        candidates = []
+        for side, data in filtered.items():
+            d = self.legs[side]
+            if d["stage"] != "ready":
+                continue
+            hip,knee,forward,straight,advance,cross = data
+            row = self.details[side]
+            other = "right" if side == "left" else "left"
+            rival = filtered.get(other)
+            dominant = (hip <= self.SINGLE_SIDE_HIP if rival is None else
+                        forward-rival[2] >= self.DOMINANCE and hip+10 <= rival[0])
+            start = (self.active_side is None and advance is not None
+                     and (d["reference_source"] == "own" or (rival is not None and rival[3] and forward >= .10 and hip <= 100 and (knee is None or knee <= 110)))
+                     and advance >= self.START_ADVANCE and dominant
+                     and max(hip,row["hip"]) <= self.START_HIP
+                     and (max(knee,row["knee"]) <= self.START_KNEE if knee is not None else
+                          max(hip,row["hip"]) <= self.PARTIAL_START_HIP
+                          and advance >= self.PARTIAL_START_ADVANCE
+                          and (row["knee"] is None or row["knee"] <= self.START_KNEE)))
+            d["run"] = d["run"]+1 if start else 0
+            if d["run"] >= self.CONFIRM:
+                candidates.append((forward,side))
+        if candidates:
+            _, side = max(candidates)
+            d = self.legs[side]
+            hip,knee,forward,straight,advance,cross = filtered[side]
+            d["stage"],d["run"],d["start"] = "active",0,now
+            d["advance_max"] = advance
+            self.active_side = side
+            self._collect(d,hip,knee,cross,advance)
+            self._collect_tech(d,side,hip,advance,cross,landmarks,aspect_ratio)
+            for other in self.SIDES:
+                if other != side:
+                    self.legs[other]["run"] = 0
+        self._update_status()
+        return min((r["knee"] for r in self.details.values() if r["knee"] is not None),default=None)
+
 
 class Superman(BaseExercise):
-    """Супермен — подъём рук и ног лёжа на животе."""
+    """Bird dog: opposite arm/leg reach from quadruped, one return = one rep."""
+    VERSION = "superman-birddog-v4"
+    SIDES = {"left": (11, 13, 15, 23, 25, 27),
+             "right": (12, 14, 16, 24, 26, 28)}
+    VISIBILITY = .35
+    TECH_VISIBILITY = .45
+    START = 65.
+    RETURN = 74.
+    # Experimental tolerances for a side / slightly oblique camera.
+    HEIGHT_LIMITS = {"arm": (30., 20.), "leg": (20., 25.)}  # below, above
+    # Arm overshoot: wrist above the torso line, corroborated by upper arm.
+    # Experimental projected-angle thresholds; do not change low-arm detection.
+    ARM_HIGH_WRIST = 12.
+    ARM_HIGH_UPPER = 5.
+    PEAK_WINDOW = 20.
+    HEIGHT_MIN_VALID = 5
+    HEIGHT_COVERAGE = .70
+    LOSS_GRACE = .8
+    MIN_DURATION = .3
+    ERROR_CODES = {
+        "arm_low": "superman_arm_not_high_enough",
+        "arm_high": "superman_arm_too_high",
+        "leg_low": "superman_leg_not_high_enough",
+        "leg_high": "superman_leg_too_high",
+        "cross": "superman_not_crossed",
+    }
+    MESSAGES = {"arm_low": "Raise arm to torso line", "arm_high": "Lower arm to torso line",
+                "leg_low": "Raise leg to torso line", "leg_high": "Lower leg to torso line",
+                "cross": "Raise opposite arm and leg"}
+
     def __init__(self):
         super().__init__()
-        self.wrong_depth_start_time = None
-        self.high_angle_reached = False
-        self.error_just_counted = False
+        self.side_counts = dict.fromkeys(self.SIDES, 0)
+        self.same_side_repeats = self.discarded = 0
+        self.last_side = self.last_rep = None
+        self.tracking_lost()
 
-    def process(self, landmarks, workout_time):
-        r_sh = [landmarks[12].x, landmarks[12].y]
-        r_hip = [landmarks[24].x, landmarks[24].y]
-        r_ankle = [landmarks[28].x, landmarks[28].y]
-        l_sh = [landmarks[11].x, landmarks[11].y]
-        l_hip = [landmarks[23].x, landmarks[23].y]
-        l_ankle = [landmarks[27].x, landmarks[27].y]
+    def reset(self):
+        self.__init__()
 
-        angle_r = calculate_angle(r_sh, r_hip, r_ankle)
-        angle_l = calculate_angle(l_sh, l_hip, l_ankle)
-        avg_angle = (angle_r + angle_l) / 2
-
+    def tracking_lost(self):
+        self.stage = "waiting"
+        self.status = "Start on hands and knees"
+        self.details = {}
         self.current_errors = []
-        current_time = time.time()
+        self.history = {k: deque(maxlen=3) for k in self._keys()}
+        self.calibration = deque(maxlen=8)
+        self.last_time = self.invalid_since = None
+        self.pending = self.return_run = 0
+        self.rep_started = None
+        self.samples = []
+        self.moved = set()
+        self.move_runs = dict.fromkeys(self._keys(), 0)
+        self.active_missing_since = None
 
-        if avg_angle > 140 and self.stage == "down":
-            self.stage = "going_up"
-            self.wrong_depth_start_time = None
-            self.high_angle_reached = False
-            self.error_just_counted = False
+    @classmethod
+    def _keys(cls):
+        return tuple((kind, side) for kind in ("arm", "leg") for side in cls.SIDES)
 
-        if avg_angle > 160:
-            self.high_angle_reached = True
+    @staticmethod
+    def _sub(a,b):
+        return tuple(x-y for x,y in zip(a,b))
 
-        if avg_angle < 130 and self.stage in ["up", "going_up"]:
-            self.stage = "down"
-            self.counter += 1
-            if not self.high_angle_reached:
-                self.current_errors.append("Поднимите руки и ноги выше")
-                if not self.error_just_counted:
-                    self.log_error("superman_not_high_enough", workout_time)
-                    self.error_just_counted = True
-            self.wrong_depth_start_time = None
+    @staticmethod
+    def _dot(a,b):
+        return sum(x*y for x,y in zip(a,b))
 
-        error_happened = False
-        if 130 < avg_angle < 155 and self.stage in ["going_up", "up"]:
-            if self.wrong_depth_start_time is None:
-                self.wrong_depth_start_time = current_time
-            elif current_time - self.wrong_depth_start_time > 1.5:
-                if "Поднимите руки и ноги выше" not in self.current_errors:
-                    self.current_errors.append("Поднимите руки и ноги выше")
-                    if not self.error_just_counted:
-                        self.log_error("superman_stuck_mid", workout_time)
-                        self.error_just_counted = True
-                        error_happened = True
+    @classmethod
+    def _unit(cls,v):
+        n = math.sqrt(cls._dot(v,v))
+        return tuple(x/n for x in v) if n > 1e-8 else None
+
+    @classmethod
+    def _angle(cls,a,b):
+        u,v = cls._unit(a),cls._unit(b)
+        if u is None or v is None:
+            return None
+        return math.degrees(math.acos(max(-1.,min(1.,cls._dot(u,v)))))
+
+    @classmethod
+    def _point(cls,landmarks,i,aspect,world=False,tech=False):
+        if landmarks is None or i >= len(landmarks):
+            return None
+        p = landmarks[i]
+        if p is None or (getattr(p,"visibility",0) or 0) < (cls.TECH_VISIBILITY if tech else cls.VISIBILITY):
+            return None
+        if world:
+            v = (p.x,p.y,getattr(p,"z",float('nan')))
         else:
-            self.wrong_depth_start_time = None
+            if not (0 <= p.x <= 1 and 0 <= p.y <= 1):
+                return None
+            v = (p.x*aspect,p.y)
+        return v if all(math.isfinite(x) for x in v) else None
 
-        if not self.current_errors and not error_happened:
-            self.error_just_counted = False
+    @classmethod
+    def _signed_height(cls, limb, target):
+        """Elevation relative to torso, positive above it; ignore lateral yaw.
 
-        return avg_angle
+        Coordinates have y down. Project onto the vertical plane along the
+        torso's horizontal direction. No unsigned angle or elbow/knee gate.
+        """
+        horizontal = tuple(0. if i == 1 else x for i,x in enumerate(target))
+        forward = cls._unit(horizontal)
+        if forward is None:
+            return None
+        along = cls._dot(limb, forward)
+        if math.hypot(along, limb[1]) < 1e-6 or along <= 0:
+            return None  # ambiguous/reversed projection
+        elevation = math.degrees(math.atan2(-limb[1], along))
+        base = math.degrees(math.atan2(-target[1], cls._dot(target, forward)))
+        return elevation - base
+
+    def _measure(self,landmarks,aspect,world):
+        p = lambda i: self._point(landmarks,i,aspect)
+        w = lambda i: self._point(world,i,1.,True,True)
+        rows = {}
+        # Use a single projected torso axis for both sides. The 3D pose
+        # estimator can introduce a side-dependent depth / roll bias.
+        # Keep the old 2D motion signal and FSM completely independent.
+        tech = lambda i: self._point(landmarks,i,aspect,tech=True)
+        shoulders = [tech(i) for i in (11,12)]
+        hips = [tech(i) for i in (23,24)]
+        common_axis = None
+        if all(q is not None for q in shoulders + hips):
+            sh_mid = tuple((x+y)/2 for x,y in zip(*shoulders))
+            hip_mid = tuple((x+y)/2 for x,y in zip(*hips))
+            candidate = self._sub(sh_mid,hip_mid)
+            length = math.hypot(*candidate)
+            if length >= .035 and abs(candidate[0]) >= .75*length:
+                common_axis = candidate
+        for side,(si,ei,wi,hi,ki,ai) in self.SIDES.items():
+            sh,hip = p(si),p(hi)
+            if sh is None or hip is None or math.dist(sh,hip)<.035:
+                continue
+            axis = self._sub(sh,hip)
+            tilt = math.degrees(math.atan2(axis[1],abs(axis[0])))
+            if abs(tilt)>40:
+                continue
+            for kind,ids,direction in (("arm",(si,ei,wi),1),("leg",(hi,ki,ai),-1)):
+                a,b,c = map(p,ids)
+                target = tuple(direction*x for x in axis)
+                if a is None or b is None or math.dist(a,b)<.018:
+                    continue
+                motion = self._angle(self._sub(b,a),target)
+                # Height is measured in the aspect-corrected image plane.
+                # The shoulder/hip-to-endpoint and proximal segment must
+                # BOTH reach the body line. A raised foot alone is not enough.
+                aa,bb,cc = map(tech,ids)
+                height = proximal = endpoint = straight = None
+                if common_axis is not None and all(q is not None for q in (aa,bb,cc)) and min(math.dist(aa,bb),math.dist(bb,cc)) >= .018:
+                    ax = tuple(direction*x for x in common_axis)
+                    proximal = self._signed_height(self._sub(bb,aa),ax)
+                    endpoint = self._signed_height(self._sub(cc,aa),ax)
+                    if proximal is not None and endpoint is not None:
+                        height = min(proximal,endpoint)
+                    straight = self._angle(self._sub(aa,bb),self._sub(cc,bb))
+                mode = "2D-common"
+                # Support/rest: proximal limb points down, not merely away from torso.
+                down = (b[1]-a[1])/math.dist(a,b)
+                rows[(kind,side)] = {"motion":motion,"height":height,"proximal_height":proximal,"endpoint_height":endpoint,"straight":straight,"mode":mode,"down":down, "reach":math.copysign(1.,target[0])*(b[0]-a[0])/math.dist(a,b)}
+        return rows
+
+    def _rest(self,row):
+        return row is not None and ((self.RETURN <= row["motion"] <= 130 and row["down"] >= .60) or (row["down"] >= .85 and abs(row["reach"]) <= .30))
+
+    def _moving(self,row):
+        return row is not None and row["motion"] <= self.START and row["reach"] >= .32
+
+    def tracking_missing(self,workout_time,reason="Pose missing"):
+        self.current_errors=[]
+        self.details={}
+        self.pending=self.return_run=0
+        self.calibration.clear()
+        for h in self.history.values(): h.clear()
+        self.move_runs=dict.fromkeys(self._keys(),0)
+        if self.stage=="active": self.samples.append({})
+        if self.invalid_since is None: self.invalid_since=workout_time
+        if workout_time-self.invalid_since>=self.LOSS_GRACE or (self.last_time is not None and workout_time-self.last_time>=self.LOSS_GRACE):
+            if self.stage=="active": self.discarded+=1
+            self.tracking_lost()
+            self.invalid_since=workout_time
+        self.status=reason+" - paused"
+
+    @staticmethod
+    def _run(values):
+        longest=run=0
+        for value in values:
+            run=run+1 if value is True else 0
+            longest=max(longest,run)
+        return longest
+
+    def _finish(self,now):
+        samples=self.samples
+        votes={k:sum(self._moving(r.get(k)) for r in samples) for k in self._keys()}
+        chosen={kind:max(self.SIDES,key=lambda s:votes[(kind,s)]) for kind in ("arm","leg")}
+        # A side needs sustained evidence, not a single landmark jump.
+        selected={kind:side if votes[(kind,side)]>=3 and votes[(kind,side)]>=votes[(kind,"right" if side=="left" else "left")]+2 else None for kind,side in chosen.items()}
+        checks={}
+        for kind in ("arm","leg"):
+            side=selected[kind]
+            if side is None:
+                # A reliably stationary limb is a low attempt; hidden limbs are unknown.
+                vals=[all((kind,s) in r and self._rest(r[(kind,s)]) for s in self.SIDES) for r in samples]
+                known=sum(vals)>=max(5,.75*len(samples))
+                stats={"value":None,"valid":sum(vals),"frames":len(samples),"run_high":0}
+                checks[kind+"_low"]={**stats,"verdict":"incorrect" if known else "unassessed"}
+                checks[kind+"_high"]={**stats,"verdict":"correct" if known else "unassessed"}
+                continue
+            key=(kind,side)
+            # Keep chronological gaps: no median window may bridge rest or occlusion.
+            moving=[r.get(key) if self._moving(r.get(key)) else None for r in samples]
+            motions=[x["motion"] for x in moving if x is not None]
+            best_motion=min(motions,default=None)
+            # Only assess the vicinity of the most extended proximal segment.
+            # No errors for ordinary ascent / descent.
+            low_limit, high_limit = self.HEIGHT_LIMITS[kind]
+            top_mask=[x is not None and x["motion"]<=best_motion+self.PEAK_WINDOW for x in moving]
+            top=[x for x,eligible in zip(moving,top_mask) if eligible]
+            valid_top=sum(x["height"] is not None for x in top)
+            missing=sum(key not in r for r in samples)
+            enough=(len(top)>=self.HEIGHT_MIN_VALID and valid_top>=self.HEIGHT_MIN_VALID
+                    and valid_top>=self.HEIGHT_COVERAGE*(len(top)+missing)
+                    and missing==0)
+            filtered=[]
+            for i in range(len(moving)):
+                window=moving[max(0,i-2):i+1]
+                # Do not mix the 2D and 3D measurements within a median window.
+                if len(window)==3 and all(x is not None and x["height"] is not None for x in window) and len({x["mode"] for x in window})==1:
+                    filtered.append(median(x["height"] for x in window))
+                else:
+                    filtered.append(None)
+            # Keep diagnostics and actual decision windows distinct. A median
+            # can use adjacent valid moving frames, but its centre must be at
+            # the top; the current trailing window is centred at i-1.
+            top_filtered=[v if i>=1 and top_mask[i-1] else None
+                          for i,v in enumerate(filtered)]
+            values=[v for v in top_filtered if v is not None]
+            peak=max(values,default=None)
+            enough = enough and len(values)>=3
+            # Above the upper bound is never part of a normal ascent or
+            # descent. Check sustained overshoot across the entire reach.
+            high_values=[v for v in filtered if v is not None]
+            high_peak=max(high_values,default=None)
+            high_flags=[None if v is None else v>high_limit for v in filtered]
+            original_high_run=self._run(high_flags)
+            arm_high_stats={}
+            if kind=="arm":
+                # Use the same valid, consecutive moving-frame windows as v3.
+                # Unlike under-reach, overshoot must not be masked by min(upper, wrist).
+                high_flags=[]
+                wrist_values=[]
+                upper_values=[]
+                for i,v in enumerate(filtered):
+                    if v is None:
+                        high_flags.append(None)
+                        continue
+                    window=moving[i-2:i+1]
+                    upper=median(x["proximal_height"] for x in window)
+                    wrist=median(x["endpoint_height"] for x in window)
+                    upper_values.append(upper)
+                    wrist_values.append(wrist)
+                    high_flags.append(wrist>self.ARM_HIGH_WRIST and upper>self.ARM_HIGH_UPPER)
+                high_peak=max(wrist_values,default=None)
+                arm_high_stats={"wrist_peak":high_peak,
+                                "upper_peak":max(upper_values,default=None),
+                                "wrist_limit":self.ARM_HIGH_WRIST,
+                                "upper_limit":self.ARM_HIGH_UPPER}
+            high_run=self._run(high_flags)
+            # A normal ascent and descent contain low angles. Only the highest
+            # sustained reach can establish insufficient height. A sustained
+            # overshoot is an error even if the limb also passed through the target.
+            low="unassessed"
+            if peak is not None and peak>=-low_limit:
+                low="correct"
+            elif peak is not None and enough:
+                low="incorrect"
+            high="incorrect" if high_run>=3 else ("correct" if enough and peak is not None and high_peak is not None and not any(flag is True for flag in high_flags) else "unassessed")
+            stats={"value":peak,"valid":valid_top,"frames":len(top)+missing,
+                   "filtered":len(values),"run_high":original_high_run,
+                   "low_limit":low_limit,"high_limit":high_limit,
+                   "proximal_peak":max((x["proximal_height"] for x in top if x["proximal_height"] is not None),default=None),
+                   "endpoint_peak":max((x["endpoint_height"] for x in top if x["endpoint_height"] is not None),default=None),
+                   "straight_max":max((x["straight"] for x in moving if x is not None and x["straight"] is not None),default=None)}
+            checks[kind+"_low"]={**stats,"verdict":low}
+            checks[kind+"_high"]={**stats,**arm_high_stats,"value":high_peak,"run_high":high_run,"filtered_all":len(high_values),"verdict":high}
+        arm,leg=selected["arm"],selected["leg"]
+        overlap=[(self._moving(r.get(("arm",arm))) and self._moving(r.get(("leg",leg)))) if arm and leg and ("arm",arm) in r and ("leg",leg) in r else None for r in samples]
+        simultaneous=self._run(overlap)>=3
+        cross="unassessed"
+        if arm and leg and simultaneous: cross="correct" if arm!=leg else "incorrect"
+        checks["cross"]={"verdict":cross,"value":f"{arm}/{leg}","valid":sum(x is not None for x in overlap),"frames":len(overlap)}
+        before=self.errors
+        self.counter+=1
+        if arm is not None:
+            self.side_counts[arm]+=1
+            self.same_side_repeats+=int(arm==self.last_side)
+            self.last_side=arm
+        for name,d in checks.items():
+            if d["verdict"]=="incorrect":
+                self.log_error(self.ERROR_CODES[name],now)
+                self.current_errors.append(self.MESSAGES[name])
+        self._record_rep_quality(before,all(d["verdict"]!="unassessed" for d in checks.values()))
+        self.last_rep={"number":self.counter,"arm":arm,"leg":leg,"duration":now-self.rep_started,"checks":checks,"quality":self.last_rep_quality,"votes":votes}
+
+    def process(self,landmarks,workout_time,aspect_ratio=1.0,world_landmarks=None):
+        self.current_errors=[]
+        if self.last_time is not None and not 0<=workout_time-self.last_time<self.LOSS_GRACE:
+            if self.stage=="active": self.discarded+=1
+            self.tracking_lost()
+        rows=self._measure(landmarks,aspect_ratio,world_landmarks)
+        self.details=rows
+        if not rows:
+            self.tracking_missing(workout_time)
+            return None
+        self.invalid_since=None
+        self.last_time=workout_time
+        for k,h in self.history.items():
+            if k in rows: h.append(rows[k]["motion"])
+            else: h.clear()
+        resting={k for k,r in rows.items() if self._rest(r)}
+        neutral=(any(k[0]=="arm" for k in resting) and any(k[0]=="leg" for k in resting) and len(resting)==len(rows))
+        moving={k for k,r in rows.items() if len(self.history[k])==3 and median(self.history[k])<=self.START and self._moving(r)}
+        angle=min((r["motion"] for r in rows.values()),default=None)
+        if self.stage=="waiting":
+            if neutral:
+                self.calibration.append(None)
+                if len(self.calibration)>=5:
+                    self.stage="ready"
+                    self.status="Ready - opposite arm and leg"
+            else: self.calibration.clear()
+            return angle
+        if self.stage=="ready":
+            self.status="Ready - opposite arm and leg"
+            self.pending=self.pending+1 if moving else 0
+            if self.pending>=2:
+                self.stage="active"
+                self.rep_started=workout_time
+                self.samples=[]
+                self.moved=set()
+                self.move_runs=dict.fromkeys(self._keys(),0)
+                self.return_run=0
+                self.active_missing_since=None
+        if self.stage=="active":
+            self.status="Extend, then return to hands and knees"
+            self.samples.append(rows)
+            if self.moved - rows.keys():
+                if self.active_missing_since is None:
+                    self.active_missing_since=workout_time
+                elif workout_time-self.active_missing_since>=1.5:
+                    self.discarded+=1
+                    self.tracking_lost()
+                    self.status="Working limb hidden - recalibrate"
+                    return angle
+            else:
+                self.active_missing_since=None
+            for k in self.move_runs:
+                self.move_runs[k]=self.move_runs[k]+1 if k in moving else 0
+                if self.move_runs[k]>=2: self.moved.add(k)
+            # Only close a rep when every reliably moved limb has returned; no guessing hidden joints.
+            returned=bool(self.moved) and self.moved<=resting and neutral and all(len(self.history[k])==3 and (median(self.history[k])>=self.RETURN or (rows[k]["down"]>=.85 and abs(rows[k]["reach"])<=.30)) for k in self.moved)
+            self.return_run=self.return_run+1 if returned else 0
+            if self.return_run>=2:
+                if workout_time-self.rep_started>=self.MIN_DURATION: self._finish(workout_time)
+                else: self.discarded+=1
+                self.stage="ready"
+                self.pending=self.return_run=0
+                self.samples=[]
+                self.status="Rep finished - change sides"
+        return angle
 
 class DumbbellCurl(BaseExercise):
     """Сгибание рук с гантелями (бицепс)."""
