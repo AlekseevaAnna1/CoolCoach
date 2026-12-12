@@ -132,6 +132,12 @@ if isinstance(exercise, Superman):
     print(f"[Superman] main={expected} exercises={actual}", flush=True)
     if actual != expected:
         raise SystemExit("Superman: replace both main.py and exercises.py with matching versions")
+if isinstance(exercise, DumbbellCurl):
+    expected = "dumbbellcurl-technique-v6"
+    actual = getattr(exercise, "VERSION", "unknown")
+    print(f"[DumbbellCurl] main={expected} exercises={actual}", flush=True)
+    if actual != expected:
+        raise SystemExit("DumbbellCurl: replace both main.py and exercises.py with matching versions")
 if isinstance(exercise, Squat):
     exercise.posture_enabled = "--no-posture" not in sys.argv
 
@@ -179,6 +185,8 @@ def print_legraise_quality(exercise):
               f"calibrated={d['calibrated']} rejects={s.get('rejects', {})} verdict={s['verdict']}", flush=True)
     print(f"Повторение {d['number']}: итоговая оценка: {REP_QUALITY_LABELS[d['quality']]}", flush=True)
 
+curl_warning_until = 0.0
+curl_warnings = []
 superman_last_state = None
 superman_last_debug = -2.0
 superman_warning_until = 0.0
@@ -469,6 +477,15 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 if state != superman_last_state or debug_time - superman_last_debug >= 1.0:
                     print(f"[Супермен] t={debug_time:.1f} stage={exercise.stage} Pose=N/A count={exercise.counter} status={exercise.status}", flush=True)
                     superman_last_state, superman_last_debug = state, debug_time
+                cv2.putText(frame, exercise.status, (10, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+            elif isinstance(exercise, DumbbellCurl):
+                debug_time = time.monotonic() - training_start_time
+                exercise.tracking_missing(debug_time)
+                smoothed_landmarks.clear()
+                state = (exercise.stage, exercise.status, exercise.counter)
+                if state != exercise.last_debug_state or debug_time - exercise.last_debug_time >= 1.0:
+                    print(f"[Сгибание рук] t={debug_time:.1f} stage={exercise.stage} Pose=N/A count={exercise.counter} status={exercise.status}", flush=True)
+                    exercise.last_debug_state, exercise.last_debug_time = state, debug_time
                 cv2.putText(frame, exercise.status, (10, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
             elif isinstance(exercise, (PushUp, Lunge, GluteBridge, Crunch, ReverseLunge, CalfRaise)):
                 exercise.tracking_missing(time.monotonic() - training_start_time)
@@ -982,6 +999,37 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                 if time.monotonic() < superman_warning_until and not exercise.current_errors:
                     for i, warning in enumerate(superman_warnings):
                         cv2.putText(frame, warning, (10, max(20, h - 115 - 26*i)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+            elif isinstance(exercise, DumbbellCurl):
+                h, w = frame.shape[:2]
+                before = exercise.counter
+                world = getattr(result, "pose_world_landmarks", None)
+                angle = exercise.process(raw_landmarks, current_workout_time, aspect_ratio=w/h,
+                                         world_landmarks=world[0] if world else None)
+                def curl_fmt(v):
+                    return "N/A" if v is None else f"{v:.1f}"
+                def curl_side(side):
+                    d = exercise.details.get(side, {})
+                    hist = exercise.history[side]
+                    filt = float(np.median(hist)) if len(hist)==3 else None
+                    return f"2D={curl_fmt(d.get('angle'))}/filtered={curl_fmt(filt)}/3D={curl_fmt(d.get('angle3d'))}/ref3D={curl_fmt(exercise.world_reference[side])}/upper={curl_fmt(d.get('elbow'))}"
+                left, right = curl_side("left"), curl_side("right")
+                state = (exercise.stage, exercise.status, exercise.counter)
+                if state != exercise.last_debug_state or current_workout_time - exercise.last_debug_time >= 1.0:
+                    print(f"[Сгибание рук] t={current_workout_time:.1f} stage={exercise.stage} L={left} R={right} tilt={curl_fmt(exercise.torso_tilt)} ref={curl_fmt(exercise.torso_reference)} count={exercise.counter} status={exercise.status}", flush=True)
+                    exercise.last_debug_state, exercise.last_debug_time = state, current_workout_time
+                for y, label in ((110, f"L: {left}"), (145, f"R: {right}"), (180, exercise.status)):
+                    cv2.putText(frame, label, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 2)
+                if exercise.counter > before:
+                    d = exercise.last_rep
+                    print(f"[Сгибание рук {d['number']}] duration={d['duration']:.2f}s missing={d['missing']} owner={d['owner']}", flush=True)
+                    for key, check in d['checks'].items():
+                        print(f"[Сгибание рук {d['number']} — {key}] {check}", flush=True)
+                    print(f"Повторение {d['number']}: оценка: {REP_QUALITY_LABELS[d['quality']]}", flush=True)
+                    curl_warnings = list(exercise.current_errors)
+                    curl_warning_until = time.monotonic() + 2.0
+                if not exercise.current_errors and time.monotonic() < curl_warning_until:
+                    for i, warning in enumerate(curl_warnings):
+                        cv2.putText(frame, warning, (10, max(20, h-115-26*i)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
             else:
                 angle = exercise.process(smoothed_list, current_workout_time)
 
@@ -1073,6 +1121,11 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                             (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 0), 2)
                 cv2.putText(frame, f"Good: {exercise.correct_reps} Bad: {exercise.incorrect_reps} N/A: {exercise.unassessed_reps} Err: {exercise.errors}",
                             (10, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.53, (0, 255, 0), 2)
+            elif isinstance(exercise, DumbbellCurl):
+                cv2.putText(frame, f"Reps: {exercise.counter} | Height OK: {exercise.correct_counter}", (10, 35),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
+                cv2.putText(frame, f"Good: {exercise.correct_reps} Bad: {exercise.incorrect_reps} N/A: {exercise.unassessed_reps} Err: {exercise.errors}", (10, 65),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.53, (0, 255, 0), 2)
             else:
                 cv2.putText(frame, f"{ex_name}: {exercise.counter}", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 0), 2)
 
@@ -1140,6 +1193,14 @@ cv2.destroyAllWindows()
 print("\n--- ТРЕНИРОВКА ЗАВЕРШЕНА ---")
 print(f"Упражнение: {ex_name}")
 print(f"Повторений / секунд: {exercise.counter}")
+if isinstance(exercise, DumbbellCurl):
+    print(f"Повторений с достаточной высотой обеих рук: {exercise.correct_counter}")
+    print(f"Отброшенных попыток: {exercise.discarded}")
+    for key, label in (("depth", "Недостаточное сгибание рук"), ("elbows", "Отведение локтей от корпуса")):
+        print(f"{label}: {exercise.error_stats.get(exercise.ERROR_CODES[key], {}).get('count', 0)}")
+    print(f"Повторений без зарегистрированных ошибок: {exercise.correct_reps}")
+    print(f"Повторений с ошибками: {exercise.incorrect_reps}")
+    print(f"Повторений с недостаточными данными: {exercise.unassessed_reps}")
 if isinstance(exercise, Superman):
     print(f"Повторений с левой рукой: {exercise.side_counts['left']}")
     print(f"Повторений с правой рукой: {exercise.side_counts['right']}")
