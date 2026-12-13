@@ -125,7 +125,7 @@ if isinstance(exercise, MountainClimber):
     if actual != expected:
         raise SystemExit("MountainClimber: replace both main.py and exercises.py with matching versions")
 if isinstance(exercise, Superman):
-    expected = "superman-birddog-v4"
+    expected = "superman-birddog-v5"
     actual = getattr(exercise, "VERSION", "unknown")
     print(f"[Superman] main={expected} exercises={actual}", flush=True)
     if actual != expected:
@@ -736,7 +736,7 @@ with PoseLandmarker.create_from_options(options) as landmarker:
                     print(f"[Пресс, повторение {exercise.counter}] Head ref={head_ref_text} "
                           f"({exercise.head_reference_status})", flush=True)
                     for name, stats in exercise.last_posture.items():
-                        unit = "%" if name in ("Hip shift", "Hip lift", "Foot shift") else "°"
+                        unit = "%" if name in ("Hip shift", "Hip lift", "Foot shift") + exercise.HAND_NAMES else "°"
                         value = "N/A" if stats["value"] is None else f"{stats['value']:.1f}{unit}"
                         print(f"[Техника, повторение {exercise.counter}] {name}={value} "
                               f"({stats['valid']}/{stats['frames']} кадров; фильтр: {stats['filtered']})", flush=True)
@@ -1241,7 +1241,8 @@ cv2.destroyAllWindows()
 # ==========================================
 print("\n--- ТРЕНИРОВКА ЗАВЕРШЕНА ---")
 print(f"Упражнение: {ex_name}")
-print(f"Повторений / секунд: {exercise.counter}")
+if not isinstance(exercise, (Plank, SidePlank)):
+    print(f"Повторений: {exercise.counter}")
 if isinstance(exercise, BicycleCrunch):
     print(f"Подтягиваний левого колена: {exercise.side_counts['left']}")
     print(f"Подтягиваний правого колена: {exercise.side_counts['right']}")
@@ -1365,6 +1366,7 @@ if isinstance(exercise, Crunch):
     print(f"Ошибок положения головы: {exercise.error_stats.get('crunch_head_alignment', {}).get('count', 0)}")
     print(f"Ошибок подъема таза: {exercise.error_stats.get('crunch_hips_shift', {}).get('count', 0)}")
     print(f"Ошибок смещения стоп: {exercise.error_stats.get('crunch_leg_position', {}).get('count', 0)}")
+    print(f"Ошибок положения рук: {exercise.error_stats.get('crunch_hands_position', {}).get('count', 0)}")
 if isinstance(exercise, (Squat, PushUp, Lunge, GluteBridge, Crunch, ReverseLunge)):
     print(f"Повторений без зарегистрированных ошибок: {exercise.correct_reps}")
     print(f"Повторений с ошибками: {exercise.incorrect_reps}")

@@ -1345,6 +1345,11 @@ class Crunch(BaseExercise):
     HEAD_LOW_LIMIT = 110.0
     HEAD_DELTA_LIMIT = 35.0
     HEAD_LOW_RISE = 35.0
+    # Wrist-to-head distance, as percent of shoulder-to-hip length.
+    HAND_DISTANCE_LIMIT = 40.0  # initial camera-test threshold
+    HAND_VISIBILITY = 0.55
+    HAND_MIN_COVERAGE = 0.30  # filtered frames / all frames; side-view acceptance only
+    HAND_NAMES = ("Left hand distance", "Right hand distance")
     SIDES = {"left": (7, 11, 23, 25, 27), "right": (8, 12, 24, 26, 28)}
 
     def __init__(self):
@@ -1390,12 +1395,12 @@ class Crunch(BaseExercise):
         self.valid = {"Align": 0, "Hip shift": 0, "Hip angle": 0, "Knee angle": 0}
         self.values = {name: [] for name in self.valid}
         self.tech_history = {name: deque(maxlen=3) for name in self.valid}
-        self.check_names = ("Hip lift", "Foot shift", "Head low angle", "Head delta")
+        self.check_names = ("Hip lift", "Foot shift", "Head low angle", "Head delta") + self.HAND_NAMES
         self.check_frames = dict.fromkeys(self.check_names, 0)
         self.check_valid = dict.fromkeys(self.check_names, 0)
         self.check_history = {name: deque(maxlen=3) for name in self.check_names}
         self.check_values = {name: [] for name in self.check_names}
-        self.check_run = {name: None for name in ("hip", "foot", "head")}
+        self.check_run = {name: None for name in ("hip", "foot", "head", "hand_left", "hand_right")}
         self.check_confirmed = dict.fromkeys(self.check_run, False)
 
     def tracking_missing(self, workout_time, reason="Pose missing"):
@@ -1502,11 +1507,30 @@ class Crunch(BaseExercise):
                 self.head_reference_status = "OK"
         self.tech_reference = {"scale": scale, "hip": hip, "ankle": ankle, "head": head0}
 
-    def _sample_checks(self, candidate, now):
+    def _hand_distances(self, landmarks, aspect_ratio, scale):
+        """Reliable visible wrists only; missing points never mean a violation."""
+        if scale < 0.04:
+            return {}
+        def point(index):
+            p = self._point(landmarks, index, aspect_ratio)
+            if p is None or landmarks[index].visibility < self.HAND_VISIBILITY:
+                return None
+            return p
+        heads = [p for i in (7, 8, 0) if (p := point(i)) is not None]
+        if not heads:
+            return {}
+        vals = {}
+        for name, index in zip(self.HAND_NAMES, (15, 16)):
+            wrist = point(index)
+            if wrist is not None:
+                vals[name] = 100.0 * min(math.dist(wrist, h) for h in heads) / scale
+        return vals
+
+    def _sample_checks(self, candidate, now, landmarks, aspect_ratio):
         _, _, _, hip, _, _, _, ankle = candidate
         ref = self.tech_reference
         scale, h0, a0, head0 = (ref.get(k) for k in ("scale", "hip", "ankle", "head"))
-        vals = {}
+        vals = self._hand_distances(landmarks, aspect_ratio, candidate[5])
         if scale is not None and a0 is not None and ankle is not None:
             vals["Foot shift"] = 100 * math.dist(ankle, a0) / scale
             if h0 is not None:
@@ -1535,6 +1559,8 @@ class Crunch(BaseExercise):
                 filtered[name] = median(hist)
                 self.check_values[name].append(filtered[name])
         tests = {
+            "hand_left": self.HAND_NAMES[0] in filtered and filtered[self.HAND_NAMES[0]] > self.HAND_DISTANCE_LIMIT,
+            "hand_right": self.HAND_NAMES[1] in filtered and filtered[self.HAND_NAMES[1]] > self.HAND_DISTANCE_LIMIT,
             "hip": "Hip lift" in filtered and filtered["Hip lift"] > self.HIP_LIFT_LIMIT,
             "foot": "Foot shift" in filtered and filtered["Foot shift"] > self.FOOT_SHIFT_LIMIT,
             "head": "Head low angle" in filtered and "Head delta" in filtered
@@ -1554,7 +1580,7 @@ class Crunch(BaseExercise):
             if now - run[0] >= self.TECH_CONFIRM_SEC and run[1] >= self.TECH_MIN_VIOLATIONS:
                 self.check_confirmed[key] = True
 
-    def _sample(self, candidate, workout_time):
+    def _sample(self, candidate, workout_time, landmarks, aspect_ratio):
         self.frames += 1
         _, _, sh, hip, ear, length, knee, ankle = candidate
         vals = {"Hip shift": 100 * math.dist(hip, self.hip_origin) / self.torso_length}
@@ -1575,7 +1601,7 @@ class Crunch(BaseExercise):
             hist.append(vals[name])
             if len(hist) == 3:
                 self.values[name].append(median(hist))
-        self._sample_checks(candidate, workout_time)
+        self._sample_checks(candidate, workout_time, landmarks, aspect_ratio)
 
     def _finish(self, workout_time):
         self.stage = "down"
@@ -1612,8 +1638,21 @@ class Crunch(BaseExercise):
             if self.check_confirmed[key] and all(enough[n] for n in names):
                 self.log_error(code, workout_time)
                 self.current_errors.append(message)
+        # One error per rep, even if both wrists are far away.
+        if any(self.check_confirmed[key] and enough[name] for key, name in zip(
+                ("hand_left", "hand_right"), self.HAND_NAMES)):
+            self.log_error("crunch_hands_position", workout_time)
+            self.current_errors.append("Keep hands near your head")
         height_known = self.peak >= self.target_rise or not self.rep_missing
-        self._record_rep_quality(before, height_known and all(enough.values()))
+        # Side-view: the hidden wrist must not invalidate the visible one.
+        # Relax coverage only for accepting a hand assessment, not for errors.
+        hands_known = (any(self._measurement_sufficient(
+            self.last_posture[name], self.TECH_MIN_FILTERED, self.HAND_MIN_COVERAGE)
+            for name in self.HAND_NAMES)
+            and not any(self.check_confirmed[key] for key in ("hand_left", "hand_right")))
+        other_checks_known = all(enough[name] for name in self.check_names
+                                 if name not in self.HAND_NAMES)
+        self._record_rep_quality(before, height_known and other_checks_known and hands_known)
         if self.last_rep_quality == "incorrect" and self.peak >= self.target_rise:
             self.status = "Rep counted - correct your technique"
         elif self.last_rep_quality == "correct":
@@ -1683,7 +1722,7 @@ class Crunch(BaseExercise):
                 else:
                     self.peak = max(self.peak, self.rise)
                     self.raw_peak = max(self.raw_peak, self.raw_angle - self.baseline)
-                self._sample(candidate, workout_time)
+                self._sample(candidate, workout_time, landmarks, aspect_ratio)
                 if self.pending >= 2:
                     self.stage = "going_up"
                     self.pending = 0
@@ -1696,7 +1735,7 @@ class Crunch(BaseExercise):
         elif self.stage == "going_up":
             self.peak = max(self.peak, self.rise)
             self.raw_peak = max(self.raw_peak, self.raw_angle - self.baseline)
-            self._sample(candidate, workout_time)
+            self._sample(candidate, workout_time, landmarks, aspect_ratio)
             if self.rise <= self.RETURN_DELTA:
                 self.pending += 1
                 if self.pending >= 2:
@@ -4521,7 +4560,7 @@ class MountainClimber(BaseExercise):
 
 class Superman(BaseExercise):
     """Bird dog: opposite arm/leg reach from quadruped, one return = one rep."""
-    VERSION = "superman-birddog-v4"
+    VERSION = "superman-birddog-v5"
     SIDES = {"left": (11, 13, 15, 23, 25, 27),
              "right": (12, 14, 16, 24, 26, 28)}
     VISIBILITY = .35
@@ -4529,11 +4568,16 @@ class Superman(BaseExercise):
     START = 65.
     RETURN = 74.
     # Experimental tolerances for a side / slightly oblique camera.
-    HEIGHT_LIMITS = {"arm": (30., 20.), "leg": (20., 25.)}  # below, above
+    HEIGHT_LIMITS = {"arm": (40., 20.), "leg": (5., 25.)}  # below, above
     # Arm overshoot: wrist above the torso line, corroborated by upper arm.
     # Experimental projected-angle thresholds; do not change low-arm detection.
     ARM_HIGH_WRIST = 12.
     ARM_HIGH_UPPER = 5.
+    # Additional evidence for a shallow arm reach, technique only.
+    ARM_WEAK_MOTION = 85.
+    ARM_WEAK_REACH = .30
+    ARM_WEAK_WRIST_REACH = .35
+    ARM_WEAK_WRIST_MOTION = 80.
     PEAK_WINDOW = 20.
     HEIGHT_MIN_VALID = 5
     HEIGHT_COVERAGE = .70
@@ -4677,9 +4721,35 @@ class Superman(BaseExercise):
                         height = min(proximal,endpoint)
                     straight = self._angle(self._sub(aa,bb),self._sub(cc,bb))
                 mode = "2D-common"
+                wrist_reach = wrist_motion = None
+                # Arm technique: use the visible ipsilateral torso as a backup
+                # only when the common axis is unavailable and side view is reliable.
+                # This does not change the motion / rest signals of the counter.
+                if kind == "arm":
+                    arm_axis = common_axis
+                    if arm_axis is None:
+                        tsh, thip = tech(si), tech(hi)
+                        if tsh is not None and thip is not None:
+                            candidate = self._sub(tsh, thip)
+                            length = math.hypot(*candidate)
+                            if length >= .035 and abs(candidate[0]) >= .75 * length:
+                                arm_axis = candidate
+                                mode = "2D-side"
+                    if arm_axis is not None:
+                        if aa is not None and bb is not None and math.dist(aa,bb) >= .018:
+                            proximal = self._signed_height(self._sub(bb,aa),arm_axis)
+                        if aa is not None and cc is not None and math.dist(aa,cc) >= .035:
+                            endpoint = self._signed_height(self._sub(cc,aa),arm_axis)
+                            wrist_reach = math.copysign(1.,arm_axis[0]) * (cc[0]-aa[0]) / math.dist(aa,cc)
+                            wrist_motion = self._angle(self._sub(cc,aa),arm_axis)
+                        if (proximal is not None and endpoint is not None and bb is not None
+                                and cc is not None and math.dist(bb,cc) >= .018):
+                            height = min(proximal,endpoint)
+                            straight = self._angle(self._sub(aa,bb),self._sub(cc,bb))
                 # Support/rest: proximal limb points down, not merely away from torso.
                 down = (b[1]-a[1])/math.dist(a,b)
-                rows[(kind,side)] = {"motion":motion,"height":height,"proximal_height":proximal,"endpoint_height":endpoint,"straight":straight,"mode":mode,"down":down, "reach":math.copysign(1.,target[0])*(b[0]-a[0])/math.dist(a,b)}
+                rows[(kind,side)] = {"motion":motion,"height":height,"proximal_height":proximal,"endpoint_height":endpoint,"straight":straight,"mode":mode,"down":down, "reach":math.copysign(1.,target[0])*(b[0]-a[0])/math.dist(a,b),
+                                     "wrist_reach":wrist_reach,"wrist_motion":wrist_motion}
         return rows
 
     def _rest(self,row):
@@ -4687,6 +4757,20 @@ class Superman(BaseExercise):
 
     def _moving(self,row):
         return row is not None and row["motion"] <= self.START and row["reach"] >= .32
+
+    def _arm_evidence(self,row):
+        # A shallow arm reach must be corroborated by the wrist and elbow;
+        # never infer the arm side from the leg side.
+        if row is None:
+            return False
+        if self._moving(row):
+            return True
+        wr, wm = row.get("wrist_reach"), row.get("wrist_motion")
+        return (row["motion"] <= self.ARM_WEAK_MOTION
+                and row["reach"] >= self.ARM_WEAK_REACH
+                and wr is not None and wm is not None
+                and wr >= self.ARM_WEAK_WRIST_REACH
+                and wm <= self.ARM_WEAK_WRIST_MOTION)
 
     def tracking_missing(self,workout_time,reason="Pose missing"):
         self.current_errors=[]
@@ -4717,6 +4801,16 @@ class Superman(BaseExercise):
         chosen={kind:max(self.SIDES,key=lambda s:votes[(kind,s)]) for kind in ("arm","leg")}
         # A side needs sustained evidence, not a single landmark jump.
         selected={kind:side if votes[(kind,side)]>=3 and votes[(kind,side)]>=votes[(kind,"right" if side=="left" else "left")]+2 else None for kind,side in chosen.items()}
+        arm_votes={side:sum(self._arm_evidence(r.get(("arm",side))) for r in samples)
+                   for side in self.SIDES}
+        arm_source="strong" if selected["arm"] is not None else "unknown"
+        if selected["arm"] is None:
+            side=max(self.SIDES,key=lambda s:arm_votes[s])
+            other="right" if side=="left" else "left"
+            evidence=[self._arm_evidence(r.get(("arm",side))) for r in samples]
+            if arm_votes[side]>=arm_votes[other]+2 and self._run(evidence)>=3:
+                selected["arm"]=side
+                arm_source="wrist-supported"
         checks={}
         for kind in ("arm","leg"):
             side=selected[kind]
@@ -4730,7 +4824,8 @@ class Superman(BaseExercise):
                 continue
             key=(kind,side)
             # Keep chronological gaps: no median window may bridge rest or occlusion.
-            moving=[r.get(key) if self._moving(r.get(key)) else None for r in samples]
+            evidence=self._arm_evidence if kind=="arm" else self._moving
+            moving=[r.get(key) if evidence(r.get(key)) else None for r in samples]
             motions=[x["motion"] for x in moving if x is not None]
             best_motion=min(motions,default=None)
             # Only assess the vicinity of the most extended proximal segment.
@@ -4742,7 +4837,7 @@ class Superman(BaseExercise):
             missing=sum(key not in r for r in samples)
             enough=(len(top)>=self.HEIGHT_MIN_VALID and valid_top>=self.HEIGHT_MIN_VALID
                     and valid_top>=self.HEIGHT_COVERAGE*(len(top)+missing)
-                    and missing==0)
+                    and (missing==0 or kind=="arm"))
             filtered=[]
             for i in range(len(moving)):
                 window=moving[max(0,i-2):i+1]
@@ -4767,26 +4862,31 @@ class Superman(BaseExercise):
             original_high_run=self._run(high_flags)
             arm_high_stats={}
             if kind=="arm":
-                # Use the same valid, consecutive moving-frame windows as v3.
-                # Unlike under-reach, overshoot must not be masked by min(upper, wrist).
+                # Independent high-arm scan: examine every reliably measured
+                # frame for the selected arm, not just the low-reach window.
+                # Both upper arm and wrist must corroborate the overshoot.
                 high_flags=[]
                 wrist_values=[]
                 upper_values=[]
-                for i,v in enumerate(filtered):
-                    if v is None:
+                arm_rows=[r.get(key) for r in samples]
+                for i in range(len(arm_rows)):
+                    window=arm_rows[max(0,i-2):i+1]
+                    if (len(window)!=3 or any(x is None or x["height"] is None for x in window)
+                            or len({x["mode"] for x in window})!=1):
                         high_flags.append(None)
                         continue
-                    window=moving[i-2:i+1]
                     upper=median(x["proximal_height"] for x in window)
                     wrist=median(x["endpoint_height"] for x in window)
                     upper_values.append(upper)
                     wrist_values.append(wrist)
                     high_flags.append(wrist>self.ARM_HIGH_WRIST and upper>self.ARM_HIGH_UPPER)
                 high_peak=max(wrist_values,default=None)
+                high_values=wrist_values
                 arm_high_stats={"wrist_peak":high_peak,
                                 "upper_peak":max(upper_values,default=None),
                                 "wrist_limit":self.ARM_HIGH_WRIST,
-                                "upper_limit":self.ARM_HIGH_UPPER}
+                                "upper_limit":self.ARM_HIGH_UPPER,
+                                "arm_source":arm_source,"arm_votes":arm_votes}
             high_run=self._run(high_flags)
             # A normal ascent and descent contain low angles. Only the highest
             # sustained reach can establish insufficient height. A sustained
@@ -4806,11 +4906,11 @@ class Superman(BaseExercise):
             checks[kind+"_low"]={**stats,"verdict":low}
             checks[kind+"_high"]={**stats,**arm_high_stats,"value":high_peak,"run_high":high_run,"filtered_all":len(high_values),"verdict":high}
         arm,leg=selected["arm"],selected["leg"]
-        overlap=[(self._moving(r.get(("arm",arm))) and self._moving(r.get(("leg",leg)))) if arm and leg and ("arm",arm) in r and ("leg",leg) in r else None for r in samples]
+        overlap=[(self._arm_evidence(r.get(("arm",arm))) and self._moving(r.get(("leg",leg)))) if arm and leg and ("arm",arm) in r and ("leg",leg) in r else None for r in samples]
         simultaneous=self._run(overlap)>=3
         cross="unassessed"
         if arm and leg and simultaneous: cross="correct" if arm!=leg else "incorrect"
-        checks["cross"]={"verdict":cross,"value":f"{arm}/{leg}","valid":sum(x is not None for x in overlap),"frames":len(overlap)}
+        checks["cross"]={"verdict":cross,"value":f"{arm}/{leg}","valid":sum(x is not None for x in overlap),"frames":len(overlap),"arm_source":arm_source,"arm_votes":arm_votes}
         before=self.errors
         self.counter+=1
         if arm is not None:
