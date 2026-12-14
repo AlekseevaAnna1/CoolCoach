@@ -21,7 +21,7 @@ from agents import llm_agent
 # pygame.mixer.music is process-global, not per _Player.
 _audio_gate = threading.Lock()
 _audio_finished_at = float('-inf')
-VERSION = 'coach-voice-v23'
+VERSION = 'coach-voice-v23-integration'
 _LIVE_RESERVE = 5.0  # bounded priority for a relevant in-flight correction
 _LOSS_NOTICE_DELAY = 4.0
 _LOSS_NEUTRAL_TEXT = 'Проверь, что всё тело видно.'
@@ -164,7 +164,7 @@ class _Player:
         self.thread=None
         self.completed=False
 
-    def play(self,data,*,gap=_AUDIO_GAP):
+    def play(self,data,*,gap=_AUDIO_GAP,kind="coach",on_started=None):
         with self.lock:
             if self.stop.is_set() or self.busy: return False
             if not _audio_gate.acquire(blocking=False): return False
@@ -173,7 +173,7 @@ class _Player:
                 return False
             self.busy=True
             self.completed=False
-            self.thread=threading.Thread(target=self._run,args=(data,),daemon=True)
+            self.thread=threading.Thread(target=self._run,args=(data,on_started),daemon=True)
             try:
                 self.thread.start()
             except Exception:
@@ -183,16 +183,16 @@ class _Player:
                 raise
             return True
 
-    def play_when_ready(self,data,seconds=4):
+    def play_when_ready(self,data,seconds=4,*,kind="coach",on_started=None):
         # Only used on finish, never block the camera loop.
         deadline=time.monotonic()+seconds
         while not self.stop.is_set():
-            if self.play(data): return True
+            if self.play(data,kind=kind,on_started=on_started): return True
             if time.monotonic()>=deadline: return False
             self.stop.wait(.03)
         return False
 
-    def _run(self,data):
+    def _run(self,data,on_started=None):
         global _audio_finished_at
         pygame=None
         played=False
@@ -207,6 +207,7 @@ class _Player:
             pygame.mixer.music.play()
             played=True
             print("[Voice] Playback started",flush=True)
+            if on_started is not None: on_started()
             while pygame.mixer.music.get_busy() and not self.stop.wait(.03): pass
             completed=not self.stop.is_set()
         except Exception as exc:
@@ -272,9 +273,11 @@ def _final_audio(text, deadline):
 
 
 class VoiceCoach:
-    def __init__(self,exercise_id):
+    def __init__(self,exercise_id,*,player_factory=None,on_summary_event=None):
         self.exercise_id=int(exercise_id)
-        self.player=_Player()
+        self._player_factory=player_factory or _Player
+        self._on_summary_event=on_summary_event
+        self.player=self._player_factory()
         self.closed=threading.Event()
         self.last_spoken=-100.0
         self.last_error={}
@@ -1073,24 +1076,45 @@ class VoiceCoach:
         threading.Thread(target=run,daemon=True).start()
 
     def finish(self,result):
+        # Optional event sink: enqueue only; may be called from a player thread.
+        session_id=result.get('session_id')
+        text_for_event=None
+        success=False
+        failure='summary_unavailable'
+        def emit(kind, **fields):
+            if self._on_summary_event is not None:
+                try:
+                    self._on_summary_event(dict(type=kind, session_id=session_id, **fields))
+                except Exception as exc:
+                    print('[Coach] Event sink:',type(exc).__name__,flush=True)
+        def started():
+            emit('summary_audio_started')
+        emit('summary_generating')
         start=time.monotonic()
-        self.close()
-        final=_Player()
+        final=None
         try:
+            self.close()
+            final=self._player_factory()
             with self.lock:
                 payload=self._final_payload(result); key=self._final_key(payload)
                 prepared=self.prepared.copy() if self.prepared else None
                 pending=self.preparing_done if self.preparing_key==key and self.preparing else None
             print('[Coach] Точные итоги:',llm_agent._final_prefix(payload),flush=True)
             if not llm_agent.enabled() or result.get('duration_sec',0)<=0:
-                print('[Coach] Итоги:',llm_agent._fallback_final(payload),flush=True)
+                text_for_event=llm_agent._fallback_final(payload)
+                failure='llm_disabled_or_empty_workout'
+                print('[Coach] Итоги:',text_for_event,flush=True)
                 if _play_finish_clip(final): final.wait(5)
                 return
             if prepared and prepared['key']==key and prepared['audio']:
                 print('[Coach] Итоги LLM:',prepared['text'],flush=True)
                 print(f'[Timing] final ready: {time.monotonic()-start:.2f} s (prepared)',flush=True)
-                if final.play_when_ready(prepared['audio'],4):
+                text_for_event=prepared['text']
+                emit('summary_ready',text=text_for_event)
+                if final.play_when_ready(prepared['audio'],4,kind='summary',on_started=started):
                     final.wait(45)
+                    success=final.completed
+                    failure='playback_incomplete'
                     print('[Coach] Итоговое аудио воспроизведено полностью' if final.completed else '[Coach] Итоговое аудио не подтверждено полностью',flush=True)
                 else: print('[Voice] Итог не воспроизведён: плеер занят',flush=True)
                 return
@@ -1124,16 +1148,28 @@ class VoiceCoach:
             threading.Thread(target=run,daemon=True).start()
             if not done.is_set(): _play_finish_clip(final)
             done.wait(max(0,deadline-time.monotonic()))
+            text_for_event=answer.get('text')
             if answer.get('audio'):
+                emit('summary_ready',text=text_for_event)
                 print(f'[Timing] final ready: {time.monotonic()-start:.2f} s',flush=True)
                 final.wait(15)
-                if final.play_when_ready(answer['audio'],10):
+                if final.play_when_ready(answer['audio'],10,kind='summary',on_started=started):
                     final.wait(60)
+                    success=final.completed
+                    failure='playback_incomplete'
                     print('[Coach] Итоговое аудио воспроизведено полностью' if final.completed else '[Coach] Итоговое аудио не подтверждено полностью',flush=True)
                 else: print('[Voice] Итог не воспроизведён: плеер занят',flush=True)
             else:
                 expired.set()
-                if not answer.get('text'): print('[Coach] Итог при недоступности LLM:',llm_agent._fallback_final(payload),flush=True)
+                failure=answer.get('error','generation_timeout')
+                if not text_for_event:
+                    text_for_event=llm_agent._fallback_final(payload)
+                    print('[Coach] Итог при недоступности LLM:',text_for_event,flush=True)
                 print('[Coach] Голосовой итог не готов за отведённое время:',answer.get('error','таймаут'),flush=True)
                 final.wait(3)
-        finally: final.close()
+        finally:
+            if final is not None: final.close()
+            if success:
+                emit('summary_audio_finished')
+            else:
+                emit('summary_failed',reason=failure,text=text_for_event)
