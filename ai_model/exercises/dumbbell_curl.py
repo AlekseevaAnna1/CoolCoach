@@ -13,7 +13,7 @@ class DumbbellCurl(BaseExercise):
     Счётчик использует 2D и резервный 3D с индивидуальным эталоном.
     Амплитуда оценивается независимо для каждой руки.
     """
-    VERSION = "dumbbellcurl-technique-v6"
+    VERSION = "dumbbellcurl-technique-v7"
     SIDES = {"left": (11, 13, 15, 23), "right": (12, 14, 16, 24)}
     VISIBILITY = .35
     TECH_VISIBILITY = .45
@@ -26,6 +26,18 @@ class DumbbellCurl(BaseExercise):
     WORLD_TOLERANCE_MAX = 98.0
     WORLD_TOLERANCE_EXCURSION = 48.0
     TOLERANCE_2D_MAX = 25.0
+    # Supplementary tolerance: paired raw 2D evidence at a measured 3D peak.
+    CORROBORATED_3D_MAX = 95.0
+    CORROBORATED_EXCURSION = 45.0
+    CORROBORATED_2D_MAX = 40.0
+    REST_ANGLE = 160.0
+    REST_SEC = .25
+    REST_SPREAD = 7.0
+    REST_DRIFT = 6.0
+    SYNC_SEC = .25
+    SYNC_DIFF = 28.0
+    SYNC_ACTIVE = 30.0
+    SYNC_STILL = 15.0
     RETURN_ANGLE = 150.0
     READY_ANGLE = 155.0
     ELBOW_LIMIT = 30.0
@@ -40,8 +52,8 @@ class DumbbellCurl(BaseExercise):
     CONFIRM = 2
     TECH_RUN = 3
     COVERAGE = .60
-    ERROR_CODES = {"depth": "curl_not_high_enough", "elbows": "elbows_flared"}
-    MESSAGES = {"depth": "Curl both arms higher", "elbows": "Keep elbows close to body"}
+    ERROR_CODES = {"depth": "curl_not_high_enough", "elbows": "elbows_flared", "sync": "curl_asymmetry"}
+    MESSAGES = {"depth": "Curl both arms higher", "elbows": "Keep elbows close to body", "sync": "Curl both arms together"}
 
     def __init__(self):
         super().__init__()
@@ -70,7 +82,8 @@ class DumbbellCurl(BaseExercise):
         self.pending_side = None
         self.modes = {s:None for s in self.SIDES}
         self.world_history = {s:deque(maxlen=3) for s in self.SIDES}
-        self.world_rest = {s:deque(maxlen=5) for s in self.SIDES}
+        self.world_rest = {s:deque(maxlen=30) for s in self.SIDES}
+        self.rest_since = None
         self.world_reference = {s:None for s in self.SIDES}
         self.current_errors = []
         self.pre_samples = deque(maxlen=18)
@@ -155,6 +168,7 @@ class DumbbellCurl(BaseExercise):
         self.pending = 0
         self.pending_side = None
         self.calibration.clear()
+        self.rest_since = None
         for hist in (*self.history.values(), *self.tech_history.values(), *self.world_history.values(), *self.world_rest.values()):
             hist.clear()
         if self.stage == "active":
@@ -170,8 +184,9 @@ class DumbbellCurl(BaseExercise):
             self.invalid_since = workout_time
         self.status = reason + " - paused"
 
-    def _sample(self, filtered, rows, tilt):
+    def _sample(self, filtered, rows, tilt, now):
         sample = {"angle_"+s:filtered.get(s) for s in self.SIDES}
+        sample["time"] = now
         for s in self.SIDES:
             sample["raw_"+s]=rows.get(s,{}).get("angle")
             sample["mode_"+s]=rows.get(s,{}).get("mode")
@@ -258,9 +273,23 @@ class DumbbellCurl(BaseExercise):
                  and max(v2,raw2)<=self.TOLERANCE_2D_MAX)
             tolerance_run=tolerance_run+1 if hit else 0
             tolerance_longest=max(tolerance_longest,tolerance_run)
+        # Raw 2D may be present for a short time while its median is warming up.
+        # Require two consecutive paired frames, including a filtered 3D angle,
+        # rather than accepting unrelated minima or a single-frame spike.
+        corroborated_limit=min(self.CORROBORATED_3D_MAX,ref-self.CORROBORATED_EXCURSION) if ref is not None else None
+        corroborated_run=corroborated_longest=0
+        for row,v in zip(self.samples,values):
+            raw2=row.get("raw_"+side)
+            raw3=row.get("raw3d_"+side)
+            hit=(corroborated_limit is not None and v is not None and raw3 is not None
+                 and max(v,raw3)<=corroborated_limit and raw2 is not None
+                 and raw2<=self.CORROBORATED_2D_MAX)
+            corroborated_run=corroborated_run+1 if hit else 0
+            corroborated_longest=max(corroborated_longest,corroborated_run)
         complete=self._peak_observed(side,valid)
         enough=len(valid)>=3 and len(valid)>=self.COVERAGE*len(values)
-        tolerance_used=longest<2 and tolerance_longest>=2
+        corroborated_used=longest<2 and tolerance_longest<2 and corroborated_longest>=2
+        tolerance_used=longest<2 and (tolerance_longest>=2 or corroborated_used)
         if limit is not None and (longest>=2 or tolerance_used or enough):
             verdict="correct" if longest>=2 or tolerance_used else "incorrect" if complete else "unassessed"
             result={"value":min(valid),"valid":len(valid),"frames":len(values),"run":longest,
@@ -271,8 +300,58 @@ class DumbbellCurl(BaseExercise):
                       reference3d=ref,limit3d=limit,valid3d=len(valid),run3d=longest,
                       excursion3d=ref-min(valid) if ref is not None and valid else None,
                       tolerance_limit3d=tolerance_limit,tolerance_run=tolerance_longest,
-                      tolerance_used=tolerance_used)
+                      tolerance_used=tolerance_used,corroborated_limit3d=corroborated_limit,
+                      corroborated_run=corroborated_longest,corroborated_used=corroborated_used)
         return result
+
+    def _sync(self):
+        # Compare both arms in the same frame and relative to their own rest
+        # angle. A missing arm is not a stationary arm.
+        paired=0
+        peak={s:0.0 for s in self.SIDES}
+        run_start=previous=None
+        longest=0.0
+        max_diff=0.0
+        leading=None
+        for row in self.samples:
+            t=row.get("time")
+            drops={}
+            if all(self.world_reference[s] is not None for s in self.SIDES):
+                for s in self.SIDES:
+                    raw=row.get("raw3d_"+s); v=row.get("angle3d_"+s)
+                    if raw is not None and v is not None:
+                        drops[s]=max(0.,self.world_reference[s]-max(raw,v))
+            else:
+                # Use the 2D fallback only with paired filtered and raw angles.
+                for s in self.SIDES:
+                    raw=row.get("raw_"+s); v=row.get("angle_"+s)
+                    if raw is not None and v is not None:
+                        drops[s]=max(0.,180.-max(raw,v))
+            if len(drops)!=2 or t is None:
+                run_start=previous=leading=None
+                continue
+            paired+=1
+            for s in self.SIDES: peak[s]=max(peak[s],drops[s])
+            diff=abs(drops["left"]-drops["right"])
+            max_diff=max(max_diff,diff)
+            leader=max(drops,key=drops.get)
+            hit=max(drops.values())>=self.SYNC_ACTIVE and diff>=self.SYNC_DIFF
+            if hit:
+                if run_start is None or previous is None or t-previous>.12 or leading!=leader:
+                    run_start=t
+                longest=max(longest,t-run_start)
+                leading=leader
+            else:
+                run_start=leading=None
+            previous=t
+        bad=longest>=self.SYNC_SEC
+        enough=paired>=3 and paired>=self.COVERAGE*len(self.samples)
+        stationary=[s for s in self.SIDES if bad and enough and peak[s]<=self.SYNC_STILL
+                    and peak[next(k for k in self.SIDES if k!=s)]>=self.SYNC_ACTIVE]
+        return {"value":max_diff if paired else None,"valid":paired,"frames":len(self.samples),
+                "limit":self.SYNC_DIFF,"duration":longest,"duration_limit":self.SYNC_SEC,
+                "excursion":peak,"stationary":stationary,
+                "verdict":"incorrect" if bad else "correct" if enough else "unassessed"}
 
     def _finish(self, now):
         duration = now-self.rep_started
@@ -287,8 +366,12 @@ class DumbbellCurl(BaseExercise):
             self.counter += 1
             checks = {"depth_"+s:self._depth(s) for s in self.SIDES}
             checks.update({"elbow_"+s:self._stats("elbow_"+s,self.ELBOW_LIMIT) for s in self.SIDES})
+            checks["sync"]=self._sync()
             before = self.errors
-            for group, keys in (("depth",("depth_left","depth_right")),("elbows",("elbow_left","elbow_right"))):
+            # The stationary hand is already explained by the sync violation.
+            # Retain a separate depth error only for a moving hand that was shallow.
+            depth_keys=tuple("depth_"+s for s in self.SIDES if s not in checks["sync"]["stationary"])
+            for group, keys in (("sync",("sync",)),("depth",depth_keys),("elbows",("elbow_left","elbow_right"))):
                 if any(checks[k]["verdict"]=="incorrect" for k in keys):
                     self.log_error(self.ERROR_CODES[group],now)
                     self.current_errors.append(self.MESSAGES[group])
@@ -302,6 +385,8 @@ class DumbbellCurl(BaseExercise):
         self.pending = 0
         self.pending_side = None
         self.pre_samples.clear()
+        self.rest_since=None
+        for hist in self.world_rest.values(): hist.clear()
         self._clear_rep()
 
     def process(self, landmarks, workout_time, aspect_ratio=1.0, world_landmarks=None):
@@ -355,18 +440,26 @@ class DumbbellCurl(BaseExercise):
             return (s in filtered and max(filtered[s],visible[s]["angle"])<self.START_ANGLE
                     or world_drop(s) is not None and world_drop(s)>=self.WORLD_START_DROP)
         tracked=set(visible)|{s for s in world_visible if self.world_reference[s] is not None}
-        if self.stage in ("waiting","ready") and not any(starting(s) for s in self.SIDES):
-            # Не обновлять эталон ни одной руки во время начала сгибания.
-            for s,hist in self.world_rest.items():
-                v=rows.get(s,{}).get("angle3d")
-                if down2(s,self.READY_ANGLE) and v is not None and v>=120 and (self.world_reference[s] is None or v>=self.world_reference[s]-15):
-                    hist.append(v)
-                    if len(hist)==5 and max(hist)-min(hist)<=10:
-                        self.world_reference[s]=median(hist)
-                else:
-                    hist.clear()
+        if self.stage in ("waiting","ready"):
+            # Update both references only in an actually stable bilateral rest.
+            # A brief near-straight frame on the way up/down must not lower them.
+            rest=all(down2(s,self.REST_ANGLE) and s in world_visible
+                     and world_visible[s]["angle3d"]>=120
+                     and (self.world_reference[s] is None or
+                          world_visible[s]["angle3d"]>=self.world_reference[s]-self.REST_DRIFT)
+                     for s in self.SIDES) and not any(starting(s) for s in self.SIDES)
+            if rest:
+                if self.rest_since is None: self.rest_since=workout_time
+                for s in self.SIDES: self.world_rest[s].append(world_visible[s]["angle3d"])
+                if (workout_time-self.rest_since>=self.REST_SEC
+                        and all(len(h)>=5 and max(h)-min(h)<=self.REST_SPREAD for h in self.world_rest.values())):
+                    for s,h in self.world_rest.items(): self.world_reference[s]=median(h)
+            else:
+                self.rest_since=None
+                for h in self.world_rest.values(): h.clear()
         if self.stage=="waiting":
-            eligible=(bool(visible) and all(down2(s,self.READY_ANGLE) for s in visible)
+            eligible=(len(visible)==2 and all(down2(s,self.READY_ANGLE) for s in self.SIDES)
+                      and (len(world_visible)!=2 or all(self.world_reference[s] is not None for s in self.SIDES))
                       and tilt is not None and abs(tilt)<=25)
             if eligible:
                 self.calibration.append(tilt)
@@ -387,7 +480,7 @@ class DumbbellCurl(BaseExercise):
                                and self.world_reference[s]-world_visible[s]["angle3d"]>=15)
                            for s in self.SIDES)
             if raw_motion or self.pre_samples and not all(down(s,self.RETURN_ANGLE) for s in tracked):
-                self._sample(filtered,rows,tilt)
+                self._sample(filtered,rows,tilt,workout_time)
                 self.pre_samples.append(self.samples.pop())
             elif not candidates:
                 self.pre_samples.clear()
@@ -397,6 +490,8 @@ class DumbbellCurl(BaseExercise):
                 self.status="Ready - curl both arms" if len(visible)==2 else "Ready - one arm visible"
                 return angle
             self.stage="active"
+            self.rest_since=None
+            for h in self.world_rest.values(): h.clear()
             pre=list(self.pre_samples)
             self.pre_samples.clear()
             self._clear_rep()
@@ -408,7 +503,7 @@ class DumbbellCurl(BaseExercise):
             self.pending_side=None
         if self.stage=="active":
             self.rep_missing |= len(tracked)<2 or len(visible)<2
-            self._sample(filtered,rows,tilt)
+            self._sample(filtered,rows,tilt,workout_time)
             if self.owner not in tracked:
                 if self.owner_missing_since is None:
                     self.owner_missing_since=workout_time

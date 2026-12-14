@@ -8,7 +8,7 @@ from .base import BaseExercise
 
 class LegRaise(BaseExercise):
     """Supine leg raise, side view. Count and height preserved; independent posture checks on tracked side."""
-    VERSION = "legraise-final-v5"
+    VERSION = "legraise-final-v7"
     KNEE_LIMIT = 150.0
     PELVIS_RISE = .10  # fraction of calibrated torso length
     PELVIS_SHOULDER_X = .18
@@ -32,11 +32,19 @@ class LegRaise(BaseExercise):
     RETURN_ANGLE = 25.0  # floor contact allowed, not required
     MIN_ATTEMPT_ANGLE = 40.0
     TARGET_ANGLE = 80.0
+    MAX_RAISE_ANGLE = 105.0
+    HIGH_CONFIRM_SEC = .10
+    SYNC_LIMIT = 25.0
+    SYNC_CONFIRM_SEC = .18
+    SYNC_COVERAGE = .50
+    SYNC_TOP_EVIDENCE = 75.0
     MAX_TORSO_TILT = 25.0
     MIN_REP_DURATION = .35
     LOSS_GRACE = .65
     CONFIRM_FRAMES = 2
     READY_FRAMES = 3
+    BOTTOM_SETTLE_SEC = .20
+    BOTTOM_SETTLE_RANGE = 3.0
 
     def __init__(self):
         super().__init__()
@@ -59,6 +67,12 @@ class LegRaise(BaseExercise):
         self.peak = self.raw_peak = self.knee_min = None
         self.high_angle_reached = False
         self.top_run = 0
+        self.motion_side = None
+        self.high_since = self.high_confirmed_sec = None
+        self.sync_since = self.sync_confirmed_sec = None
+        self.sync_history = deque(maxlen=3)
+        self.sync_frames = self.sync_valid = self.sync_together = self.sync_top = 0
+        self.sync_max = 0.0
         self.posture = self._new_posture()
 
     def _clear_tracking(self):
@@ -72,6 +86,7 @@ class LegRaise(BaseExercise):
         self.side = None
         self.direction = None
         self.history = deque(maxlen=3)
+        self.motion_history = deque(maxlen=3)
         self.pending = 0
         self.invalid_since = self.last_valid_time = None
         self.angle = self.raw_angle = self.knee_angle = None
@@ -132,6 +147,7 @@ class LegRaise(BaseExercise):
         self.next_reference = None
         self.calibration = deque(maxlen=self.CALIBRATION_FRAMES)
         self.pending_quality = None
+        self.bottom_stable_since = None
         self.last_finalized = None
         self.finalized_counter = 0
 
@@ -240,6 +256,53 @@ class LegRaise(BaseExercise):
         if reason is not None:
             stats["rejects"][reason] = stats["rejects"].get(reason, 0) + 1
 
+    def _collect_motion(self, rows, now, a, raw):
+        # Separate motion tracking from the side used to calibrate the pelvis.
+        # A missing far leg is not evidence of a stationary leg.
+        if min(a, raw) > self.MAX_RAISE_ANGLE:
+            if self.high_since is None:
+                self.high_since = now
+            elif now - self.high_since + 1e-9 >= self.HIGH_CONFIRM_SEC and self.high_confirmed_sec is None:
+                self.high_confirmed_sec = self.high_since
+        else:
+            self.high_since = None
+        if max(a, raw) < self.START_ANGLE:
+            self.sync_history.clear()
+            self.sync_since = None
+            return
+        self.sync_frames += 1
+        if not all(s in rows for s in self.SIDES):
+            self.sync_history.clear()
+            self.sync_since = None
+            return
+        left, right = (rows[s]["angle"] for s in self.SIDES)
+        diff = abs(left - right)
+        self.sync_valid += 1
+        self.sync_history.append(diff)
+        if len(self.sync_history) < 3:
+            return
+        filtered = median(self.sync_history)
+        self.sync_max = max(self.sync_max, filtered)
+        if min(left, right) >= self.START_ANGLE and max(diff, filtered) <= self.SYNC_LIMIT:
+            self.sync_together += 1
+            if min(left, right) >= self.SYNC_TOP_EVIDENCE:
+                self.sync_top += 1
+        if min(diff, filtered) > self.SYNC_LIMIT:
+            if self.sync_since is None:
+                self.sync_since = now
+            elif now - self.sync_since + 1e-9 >= self.SYNC_CONFIRM_SEC and self.sync_confirmed_sec is None:
+                self.sync_confirmed_sec = self.sync_since
+        else:
+            self.sync_since = None
+
+    def _sync_verdict(self):
+        if self.sync_confirmed_sec is not None:
+            return "incorrect"
+        if (self.sync_valid >= 5 and self.sync_valid >= self.SYNC_COVERAGE * self.sync_frames
+                and self.sync_together >= 3 and (not self.high_angle_reached or self.sync_top >= 3)):
+            return "correct"
+        return "unassessed"
+
     def _collect_posture(self, checks, row, workout_time, lower=False):
         ref = self.reference
         if not lower:
@@ -269,6 +332,7 @@ class LegRaise(BaseExercise):
         if pending is None:
             return
         self.pending_quality = None
+        self.bottom_stable_since = None
         checks = pending["checks"]
         result = {}
         for key, stats in checks.items():
@@ -280,17 +344,22 @@ class LegRaise(BaseExercise):
                 self.log_error(code, stats["confirmed_sec"] if stats["confirmed_sec"] is not None else pending["time"])
                 self.current_errors.append(message)
         self._record_rep_quality(pending["errors_before"], pending["height"] != "unassessed"
+                                 and pending["sync"] != "unassessed"
                                  and all(r["verdict"] != "unassessed" for r in result.values()))
         self.finalized_counter = pending["number"]
         self.last_finalized = {"number": pending["number"], "checks": result,
                                "quality": self.last_rep_quality,
-                               "calibrated": pending["calibrated"]}
+                               "calibrated": pending["calibrated"], "sync": pending["sync"]}
 
     def tracking_missing(self, workout_time):
         self.current_errors = []
+        self.bottom_stable_since = None
         self.details = {}
         self.angle = self.raw_angle = self.knee_angle = None
         self.history.clear()
+        self.motion_history.clear()
+        self.high_since = self.sync_since = None
+        self.sync_history.clear()
         self.calibration.clear()
         self.next_reference = None
         self._posture_gap(self.posture)
@@ -301,6 +370,7 @@ class LegRaise(BaseExercise):
         if self.rep_start is not None:
             self.rep_frames += 1
             self.rep_missing = True
+            self.sync_frames += 1
             for key in ("knee", "pelvis"):
                 self.posture[key]["frames"] += 1
         if self.invalid_since is None:
@@ -332,27 +402,34 @@ class LegRaise(BaseExercise):
                 self.details = rows
                 self.status = "Lower legs to start"
                 return None
-        if self.side not in rows:
+        if self.side not in rows or (self.motion_side is not None and self.motion_side not in rows):
             self.tracking_missing(workout_time)
             return None
         self.details = rows
         row = rows[self.side]
         self.last_valid_time = workout_time
         self.invalid_since = None
-        self.raw_angle = row["angle"]
+        # Maximum of the two available angles drives the state machine. Keep
+        # the moving-side identity locked during a repetition to prevent a
+        # hidden raised leg from being mistaken for the bottom position.
+        motion_side = max(rows, key=lambda s: rows[s]["angle"])
+        self.raw_angle = rows[motion_side]["angle"]
         self.knee_angle = row["knee"]
-        self.history.append(self.raw_angle)
-        if len(self.history) < 3:
+        self.history.append(row["angle"])
+        self.motion_history.append(self.raw_angle)
+        if len(self.motion_history) < 3:
             self.status = "Collecting stable frames"
             self.angle = None
             return None
-        self.angle = median(self.history)
+        self.angle = median(self.motion_history)
         a = self.angle
-        if self.stage in ("waiting", "down"):
+        if self.stage in ("waiting", "down") and max(a, self.raw_angle) <= self.RETURN_ANGLE:
             self._calibrate_floor(row)
             if self.pending_quality is None:
                 self._apply_next_reference()
         bottom = max(a, self.raw_angle) <= self.RETURN_ANGLE
+        if not bottom:
+            self.calibration.clear()
         if self.stage == "waiting":
             self.pending = self.pending + 1 if bottom else 0
             if self.pending >= self.READY_FRAMES:
@@ -364,9 +441,20 @@ class LegRaise(BaseExercise):
             return a
         if self.stage == "down":
             if self.pending_quality is not None:
-                if max(a, self.raw_angle) <= self.RETURN_ANGLE:
+                if bottom:
                     self._collect_posture(self.pending_quality["checks"], row, workout_time, lower=True)
+                    # Once the low pose has settled, close this repetition now,
+                    # not at the start of the next one. Floor contact is optional.
+                    if max(self.motion_history) - min(self.motion_history) <= self.BOTTOM_SETTLE_RANGE:
+                        if self.bottom_stable_since is None:
+                            self.bottom_stable_since = workout_time
+                        elif workout_time - self.bottom_stable_since + 1e-9 >= self.BOTTOM_SETTLE_SEC:
+                            self.finish_pending()
+                            self._apply_next_reference()
+                    else:
+                        self.bottom_stable_since = None
                 else:
+                    self.bottom_stable_since = None
                     self._posture_gap(self.pending_quality["checks"])
             self.pending = self.pending + 1 if min(a, self.raw_angle) >= self.START_ANGLE else 0
             if self.pending < self.CONFIRM_FRAMES:
@@ -377,11 +465,14 @@ class LegRaise(BaseExercise):
             self.calibration.clear()
             self._clear_rep()
             self.rep_start = workout_time
+            self.motion_side = (self.side if self.raw_angle - row["angle"] <= self.SYNC_LIMIT
+                                else motion_side)
             self.stage = "going_up"
             self.pending = 0
         self.rep_frames += 1
         self.rep_valid += 1
         self._collect_posture(self.posture, row, workout_time)
+        self._collect_motion(rows, workout_time, a, self.raw_angle)
         self.peak = a if self.peak is None else max(self.peak, a)
         self.raw_peak = self.raw_angle if self.raw_peak is None else max(self.raw_peak, self.raw_angle)
         if self.knee_angle is not None:
@@ -401,9 +492,16 @@ class LegRaise(BaseExercise):
             else:
                 self.counter += 1
                 before = self.errors
-                if self.high_angle_reached:
+                sync = self._sync_verdict()
+                if self.high_confirmed_sec is not None:
+                    verdict = "incorrect"
+                    self.log_error("legraise_too_high", self.high_confirmed_sec)
+                    self.current_errors.append("Stop at vertical - do not raise legs toward head")
+                    self.status = "Rep counted - legs too high"
+                elif self.high_angle_reached:
                     verdict = "correct"
-                    self.correct_counter += 1
+                    if sync == "correct":
+                        self.correct_counter += 1
                     self.status = "Rep counted - height OK"
                 elif self.rep_missing:
                     verdict = "unassessed"
@@ -413,12 +511,31 @@ class LegRaise(BaseExercise):
                     self.log_error("legraise_not_high_enough", workout_time)
                     self.current_errors.append("Raise legs higher")
                     self.status = "Rep counted - raise higher"
-                self.last_rep = {"side": self.side, "peak": self.peak, "raw_peak": self.raw_peak,
+                if sync == "incorrect":
+                    self.log_error("legraise_asymmetry", self.sync_confirmed_sec)
+                    self.current_errors.append("Raise both legs together")
+                    self.status = "Rep counted - raise both legs together"
+                elif sync == "unassessed" and verdict == "correct":
+                    self.status = "Rep counted - both legs not fully assessed"
+                self.last_rep = {"side": self.side, "motion_side": self.motion_side,
+                                 "sync": {"verdict": sync, "valid": self.sync_valid,
+                                          "frames": self.sync_frames, "max_difference": self.sync_max,
+                                          "top_together": self.sync_top},
+                                 "high_confirmed": self.high_confirmed_sec is not None, "peak": self.peak, "raw_peak": self.raw_peak,
                                  "knee_min": self.knee_min, "valid": self.rep_valid,
                                  "frames": self.rep_frames, "missing": self.rep_missing,
                                  "duration": duration, "verdict": verdict}
+                print(f'[Подъёмы ног {self.counter} — верхняя граница] '
+                      f'peak={self.peak:.1f}° limit={self.MAX_RAISE_ANGLE:.1f}° '
+                      f'confirmed={self.high_confirmed_sec is not None}', flush=True)
+                print(f'[Подъёмы ног {self.counter} — синхронность] '
+                      f'motion_side={self.motion_side} '
+                      f'valid={self.sync_valid}/{self.sync_frames} '
+                      f'max_diff={self.sync_max:.1f}° top_together={self.sync_top} '
+                      f'verdict={sync}', flush=True)
+                self.bottom_stable_since = None
                 self.pending_quality = {"number": self.counter, "checks": self.posture,
-                                        "height": verdict, "errors_before": before,
+                                        "height": verdict, "sync": sync, "errors_before": before,
                                         "time": workout_time, "calibrated": self.reference is not None}
             self._clear_rep()
         return a

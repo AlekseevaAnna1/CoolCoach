@@ -8,7 +8,7 @@ from .base import BaseExercise
 
 class LateralRaise(BaseExercise):
     """Combined front raise, horizontal abduction, then lowering; front/oblique view."""
-    VERSION = "lateralraise-shrug-v5"
+    VERSION = "lateralraise-shrug-v8"
     SIDES = {"left": (11, 13, 15, 23), "right": (12, 14, 16, 24)}
     VISIBILITY = .45
     START_ANGLE = 25.0
@@ -16,7 +16,17 @@ class LateralRaise(BaseExercise):
     TARGET_ANGLE = 78.0
     DIRECTION_TOLERANCE = 35.0
     WRIST_TOLERANCE = .12  # fraction of shoulder-to-hip length
+    FRONT_HEIGHT_MIN = 73.0
+    SIDE_HEIGHT_MIN = 75.0
+    HEIGHT_WRIST_CONFIRM = .10
+    FRONT_TOP_DIRECTION = 45.0  # only after the forward phase has been confirmed
+    TOP_SYNC_WINDOW = .22  # seconds; brief left/right timing differences
+    SINGLE_ARM_ATTEMPT_ANGLE = 60.0
     MIN_REP_DURATION = .25
+    READY_STABLE_SECONDS = .65
+    ATTEMPT_MIN_ANGLE = 45.0
+    SIDE_ONLY_MIN_ANGLE = 50.0
+    SIDE_ONLY_WRIST_LIMIT = .65  # fraction of torso length below shoulder
     LOSS_GRACE = .65
     CONFIRM_FRAMES = 2
     ASYMMETRY_LIMIT = 15.0
@@ -54,6 +64,8 @@ class LateralRaise(BaseExercise):
         self.invalid_since = None
         self.last_valid_time = None
         self.pending = 0
+        self.ready_since = None
+        self.ready_anchor = None
         self.shrug_reference = {}
         self.shrug_calibration = {s: deque(maxlen=self.SHRUG_REFERENCE_FRAMES) for s in self.SIDES}
         self._clear_rep()
@@ -66,6 +78,16 @@ class LateralRaise(BaseExercise):
         self.rep_valid = 0
         self.top_run = 0
         self.phase_run = {p: 0 for p in ("front", "side", "front_top", "side_top")}
+        self.arm_raise_run = {s: 0 for s in self.SIDES}
+        self.arm_raised = {s: False for s in self.SIDES}
+        self.attempt_run = 0
+        self.attempt_confirmed = False
+        self.side_attempt_run = {s: 0 for s in self.SIDES}
+        self.side_attempt_confirmed = False
+        self.arm_top_run = {p: {s: 0 for s in self.SIDES} for p in ("front", "side")}
+        self.arm_top_time = {p: {s: None for s in self.SIDES} for p in ("front", "side")}
+        self.phase_best = {p: {s: {"angle": None, "wrist": None} for s in self.SIDES}
+                           for p in ("front", "side")}
         self.front_seen = False
         self.side_seen = False
         self.side_after_front = False
@@ -276,10 +298,76 @@ class LateralRaise(BaseExercise):
                        math.degrees(math.acos(cosine)), f, o)
         return rows
 
+    def _collect_phase_heights(self, filtered, rows, workout_time):
+        # Confirm each arm independently, but only within the same short phase.
+        # The direction of the forward raise may widen slightly into the transition;
+        # a purely sideways raise cannot establish forward height.
+        for s in self.SIDES:
+            f, r = filtered[s], rows[s]
+            active = min(f[0], r[0]) >= self.START_ANGLE
+            self.arm_raise_run[s] = self.arm_raise_run[s] + 1 if active else 0
+            if self.arm_raise_run[s] >= self.CONFIRM_FRAMES:
+                self.arm_raised[s] = True
+        substantial = any(min(filtered[s][0], rows[s][0]) >= self.ATTEMPT_MIN_ANGLE
+                          for s in self.SIDES)
+        self.attempt_run = self.attempt_run + 1 if substantial else 0
+        if self.attempt_run >= self.CONFIRM_FRAMES:
+            self.attempt_confirmed = True
+        # A low sideways-only adjustment needs additional evidence of a
+        # deliberate lift. Keep forward-led and clear unilateral attempts intact.
+        for s in self.SIDES:
+            f, r = filtered[s], rows[s]
+            side_dir = math.cos(math.radians(self.DIRECTION_TOLERANCE))
+            def meaningful(row):
+                return row[4] >= side_dir and (
+                    row[0] >= self.SIDE_ONLY_MIN_ANGLE or
+                    (row[0] >= self.ATTEMPT_MIN_ANGLE and row[1] <= self.SIDE_ONLY_WRIST_LIMIT))
+            ok = meaningful(f) and meaningful(r)
+            self.side_attempt_run[s] = self.side_attempt_run[s] + 1 if ok else 0
+            if self.side_attempt_run[s] >= self.CONFIRM_FRAMES:
+                self.side_attempt_confirmed = True
+        for phase, idx, lower, allowed, enabled in (
+                ("front", 3, self.FRONT_HEIGHT_MIN, self.FRONT_TOP_DIRECTION,
+                 self.front_seen and not self.side_seen),
+                ("side", 4, self.SIDE_HEIGHT_MIN, self.DIRECTION_TOLERANCE,
+                 self.side_seen)):
+            if not enabled:
+                continue
+            strict_dir = math.cos(math.radians(self.DIRECTION_TOLERANCE))
+            relaxed_dir = math.cos(math.radians(allowed))
+            for s in self.SIDES:
+                f, r = filtered[s], rows[s]
+                if min(f[idx], r[idx]) >= relaxed_dir and min(f[0], r[0]) >= self.START_ANGLE:
+                    best = self.phase_best[phase][s]
+                    best["angle"] = f[0] if best["angle"] is None else max(best["angle"], f[0])
+                    best["wrist"] = f[1] if best["wrist"] is None else min(best["wrist"], f[1])
+                # Keep the original criterion; the lower angle needs stronger
+                # wrist evidence. Both raw and median observations must agree.
+                def high(row):
+                    return ((row[0] >= self.TARGET_ANGLE and row[1] <= self.WRIST_TOLERANCE
+                             and row[idx] >= strict_dir)
+                            or (row[0] >= lower and row[1] <= self.HEIGHT_WRIST_CONFIRM
+                                and row[idx] >= relaxed_dir))
+                run = self.arm_top_run[phase]
+                run[s] = run[s] + 1 if high(f) and high(r) else 0
+                if run[s] >= self.CONFIRM_FRAMES:
+                    self.arm_top_time[phase][s] = workout_time
+            times = list(self.arm_top_time[phase].values())
+            if all(t is not None and 0 <= workout_time-t <= self.TOP_SYNC_WINDOW for t in times):
+                # Do not combine an earlier raised arm with a much later lift
+                # after it has already dropped substantially.
+                if all(min(filtered[s][0], rows[s][0]) >= lower-8
+                       and max(filtered[s][1], rows[s][1]) <= .25 for s in self.SIDES):
+                    setattr(self, phase + "_height", True)
+
     def tracking_missing(self, workout_time):
         self.current_errors = []
         self.details = {}
         self.pending = self.top_run = self.transition_run = 0
+        self.ready_since = self.ready_anchor = None
+        self.attempt_run = 0
+        for s in self.SIDES:
+            self.side_attempt_run[s] = 0
         for k in self.tech_run:
             self.tech_run[k] = 0
         for sides in self.extra.values():
@@ -291,6 +379,11 @@ class LateralRaise(BaseExercise):
             h.clear()
         for p in self.phase_run:
             self.phase_run[p] = 0
+        for s in self.SIDES:
+            self.arm_raise_run[s] = 0
+            for phase in self.arm_top_run:
+                self.arm_top_run[phase][s] = 0
+                self.arm_top_time[phase][s] = None
         for hist in self.history.values():
             hist.clear()
         if self.rep_start is not None:
@@ -308,6 +401,31 @@ class LateralRaise(BaseExercise):
         if workout_time - self.rep_start < self.MIN_REP_DURATION:
             self.stage = "down"
             self.status = "Movement too short - ignored"
+            self._clear_rep()
+            return
+        # A small isolated hand adjustment is not a two-arm exercise attempt.
+        # A clear high unilateral lift remains assessable as an asymmetry error.
+        bilateral = all(self.arm_raised.values())
+        clear_unilateral = (max((v or 0.0) for v in self.peaks.values()) >= self.SINGLE_ARM_ATTEMPT_ANGLE
+                            and self.tech_longest["asymmetry"] >= self.TECHNIQUE_CONFIRM)
+        if not (bilateral or clear_unilateral):
+            self.stage = "down"
+            self.status = "Isolated arm movement - ignored"
+            print("[LateralRaise] Isolated arm movement ignored")
+            self._clear_rep()
+            return
+        # Require actual arm elevation, not just small bilateral stance adjustments.
+        if not self.attempt_confirmed:
+            self.stage = "down"
+            self.status = "Small arm movement - ignored"
+            print("[LateralRaise] Small arm movement ignored")
+            self._clear_rep()
+            return
+        if (self.side_seen and not self.front_seen and not clear_unilateral
+                and not self.side_attempt_confirmed):
+            self.stage = "down"
+            self.status = "Small sideways adjustment - ignored"
+            print("[LateralRaise] Small sideways adjustment ignored")
             self._clear_rep()
             return
         before = self.errors
@@ -361,7 +479,14 @@ class LateralRaise(BaseExercise):
                          "front_seen": self.front_seen, "side_seen": self.side_seen,
                          "side_before_front": self.side_before_front,
                          "side_after_front": self.side_after_front, "transition_low": self.transition_low,
-                         "front_height": self.front_height, "side_height": self.side_height}
+                          "front_height": self.front_height, "side_height": self.side_height,
+                          "phase_best": self.phase_best}
+        def fmt(v, scale=1):
+            return "N/A" if v is None else f"{v*scale:.1f}"
+        for phase, arms in self.phase_best.items():
+            detail = " ".join(f"{side}: angle={fmt(d['angle'])} wrist={fmt(d['wrist'], 100)}%"
+                              for side, d in arms.items())
+            print(f"[LateralRaise] {phase} {detail}; height={getattr(self, phase + '_height')}")
         self._record_rep_quality(before, verdict != "unassessed")
         self.stage = "down"
         self._clear_rep()
@@ -411,11 +536,25 @@ class LateralRaise(BaseExercise):
                 for h in self.shrug_calibration.values():
                     h.clear()
         if self.stage == "waiting":
-            self.pending = self.pending + 1 if is_down else 0
-            if self.pending >= 3:
+            neutral = is_down and all(row[1] >= .65 for data in (filtered, rows)
+                                      for row in data.values())
+            if not neutral:
+                self.ready_since = self.ready_anchor = None
+            else:
+                stable = self.ready_anchor is not None and all(
+                    abs(data[s][0] - self.ready_anchor[s][0]) <= 8.0
+                    and abs(data[s][1] - self.ready_anchor[s][1]) <= .15
+                    for data in (filtered, rows) for s in self.SIDES)
+                if not stable:
+                    self.ready_since = workout_time
+                    self.ready_anchor = dict(filtered)
+            if (neutral and self.ready_since is not None
+                    and workout_time - self.ready_since >= self.READY_STABLE_SECONDS):
                 self.stage = "down"
                 self.pending = 0
+                self.ready_since = self.ready_anchor = None
                 self.status = "Ready - raise arms"
+                print("[LateralRaise] Stable starting position confirmed")
             else:
                 self.status = "Lower both arms - stand still"
         elif self.stage == "down":
@@ -459,6 +598,7 @@ class LateralRaise(BaseExercise):
                     self.side_before_front = True
             if confirmed("side_top"):
                 self.side_height = True
+            self._collect_phase_heights(filtered, rows, workout_time)
             self.high_angle_reached = self.front_height and self.side_height
             if self.side_after_front:
                 self.stage = "side"

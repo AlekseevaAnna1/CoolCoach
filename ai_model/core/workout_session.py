@@ -53,6 +53,11 @@ class WorkoutSession:
                                     self.session_id, duration, self.longest_correct_hold)
         result.update(stage=self.exercise.stage, status=self.exercise.status,
                       current_errors=list(self.exercise.current_errors))
+        # Feed the live side counters to the voice agent on every frame.
+        # Copy the dictionary so earlier snapshots cannot change retroactively.
+        if isinstance(self.exercise, Superman):
+            result["side_counts"] = dict(self.exercise.side_counts)
+            result["total_reps"] = self.exercise.counter
         return result
 
     def process_landmarks(self, landmarks, *, aspect_ratio=1.0, world_landmarks=None, workout_time=None):

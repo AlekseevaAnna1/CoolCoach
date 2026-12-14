@@ -41,19 +41,19 @@ def choose_exercise():
         if actual != expected:
             raise SystemExit("ReverseLunge: replace both main.py and exercises.py with matching versions")
     if isinstance(exercise, CalfRaise):
-        expected = "calfraise-v11"
+        expected = "calfraise-v18"
         actual = getattr(exercise, "VERSION", "unknown")
         print(f"[CalfRaise] main={expected} exercises={actual}", flush=True)
         if actual != expected:
             raise SystemExit("CalfRaise: replace both main.py and exercises.py with matching versions")
     if isinstance(exercise, LateralRaise):
-        expected = "lateralraise-shrug-v5"
+        expected = "lateralraise-shrug-v8"
         actual = getattr(exercise, "VERSION", "unknown")
         print(f"[LateralRaise] main={expected} exercises={actual}", flush=True)
         if actual != expected:
             raise SystemExit("LateralRaise: replace both main.py and exercises.py with matching versions")
     if isinstance(exercise, LegRaise):
-        expected = "legraise-final-v5"
+        expected = "legraise-final-v7"
         actual = getattr(exercise, "VERSION", "unknown")
         print(f"[LegRaise] main={expected} exercises={actual}", flush=True)
         if actual != expected:
@@ -71,7 +71,7 @@ def choose_exercise():
         if actual != expected:
             raise SystemExit("Superman: replace both main.py and exercises.py with matching versions")
     if isinstance(exercise, DumbbellCurl):
-        expected = "dumbbellcurl-technique-v6"
+        expected = "dumbbellcurl-technique-v7"
         actual = getattr(exercise, "VERSION", "unknown")
         print(f"[DumbbellCurl] main={expected} exercises={actual}", flush=True)
         if actual != expected:

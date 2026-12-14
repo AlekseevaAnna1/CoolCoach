@@ -13,7 +13,7 @@ class CalfRaise(BaseExercise):
     Пятка/носок — дополнительный сигнал, а не обязательное условие.
     Все расстояния нормируются на длину голени в исходной стойке.
     """
-    VERSION = "calfraise-v11"
+    VERSION = "calfraise-v18"
     LEAN_LIMIT = 12.0
     LEAN_MIN_FILTERED = 5
     LEAN_MIN_COVERAGE = 0.60
@@ -27,6 +27,22 @@ class CalfRaise(BaseExercise):
     START_THRESHOLD = 0.025
     TARGET_THRESHOLD = 0.18
     HEIGHT_TOLERANCE_MIN = 0.16
+    # Дополнительный допуск для боковой проекции: пятка действительно
+    # поднялась на целевые 18%, а остальные сигналы подтверждают движение.
+    HEEL_SUPPORTED_MIN = 0.155
+    HEEL_SUPPORTED_ANKLE = 0.145
+    HEEL_SUPPORTED_BODY = 0.15
+    HEEL_SUPPORTED_RELATIVE = 0.12
+    HEEL_SUPPORTED_ANGLE = 20.0
+    # Пограничный подъём при согласованных сигналах (боковой ракурс).
+    # Порог 18% остаётся основным; это узкий дополнительный допуск.
+    BORDERLINE_MIN = .155
+    BORDERLINE_ANKLE = .15
+    BORDERLINE_BODY = .20
+    BORDERLINE_HEEL = .175
+    BORDERLINE_RELATIVE = .15
+    BORDERLINE_FOOT_ANGLE = 20.0
+    BORDERLINE_ANKLE_ANGLE = 16.0
     NEAR_FOOT_ANGLE = 20.0
     NEAR_ANKLE_ANGLE = 14.0
     # Экспериментальные пороги по журналам реальной камеры.
@@ -35,6 +51,26 @@ class CalfRaise(BaseExercise):
     ANGLE_MIN_FILTERED = 5
     ANGLE_MIN_COVERAGE = 0.60
     RETURN_THRESHOLD = 0.018
+    # Дополнительный возврат при небольшом остаточном смещении опоры.
+    # Эти пороги относятся только к границе повторения, не к его качеству.
+    SOFT_RETURN_LIMIT = 0.045
+    SOFT_RETURN_MIN_PEAK = 0.06
+    SOFT_RETURN_MIN_DROP = 0.04
+    SOFT_RETURN_FRAMES = 3
+    # Нижняя точка при смещении проекции лодыжки: отдельна от оценки высоты.
+    SHIFTED_RETURN_LIMIT = .10
+    SHIFTED_RETURN_FRAMES = 4
+    MIN_CYCLE_RISE = .05
+    # Короткий цикл при шаге из исходной стойки: лодыжка ниже базы,
+    # а пятка ещё поднята и не вернулась вниз. Не считаем это подъёмом.
+    SHORT_CYCLE_MAX = .12
+    DEPARTURE_ANKLE_BELOW = .025
+    DEPARTURE_HEEL_ABOVE = .045
+    DEPARTURE_FOOT_DISAGREEMENT = .075
+    DEPARTURE_HEEL_MIN_DROP = .025
+    SETTLED_BOTTOM_SEC = .20
+    SETTLED_BOTTOM_RANGE = .025
+    REBASE_MIN_CHANGE = .018
     MIN_REP_DURATION = 0.25
     LOSS_GRACE = 0.65
     ACTIVE_LOSS_GRACE = 1.8
@@ -65,6 +101,8 @@ class CalfRaise(BaseExercise):
         self.stage = "calibrating"
         self.status = "Stand flat - calibrating"
         self.baselines = {}
+        # Единственная рабочая сторона от калибровки до потери отслеживания.
+        self.tracked_side = None
         self.samples = {s: deque(maxlen=30) for s in self.FOOT_POINTS}
         self.history = {s: deque(maxlen=3) for s in self.FOOT_POINTS}
         self.height_history = {s: deque(maxlen=3) for s in self.FOOT_POINTS}
@@ -79,6 +117,14 @@ class CalfRaise(BaseExercise):
         self.pending_side = None
         self.pending_frames = 0
         self.return_frames = 0
+        self.soft_return_frames = 0
+        self.peak_motion = 0.0
+        self.pending_start_time = None
+        self.rep_floor = 0.0
+        self.shifted_bottom_rows = deque(maxlen=self.SHIFTED_RETURN_FRAMES)
+        self.settled_bottom_rows = deque(maxlen=30)
+        self.rebase_pending = False
+        self.start_floor = {s: 0.0 for s in self.FOOT_POINTS}
         self.rep_missing = False
         self.recovery_pending = False
         self._reset_diagnostics()
@@ -185,8 +231,9 @@ class CalfRaise(BaseExercise):
 
     @classmethod
     def _height_verdict(cls, peak_lift, diagnostics, rep_missing=False):
-        """Основной порог 18%. Допуск от 16% при согласованных сигналах.
-        При пропусках кадров допуск не применяется.
+        """Основной порог 18%; условный допуск по надёжным сигналам пятки.
+        При пропусках допускается только уже подтверждённая полная высота,
+        а не пограничный подъём.
         """
         def reliable(key):
             d = diagnostics.get(key, {})
@@ -204,6 +251,7 @@ class CalfRaise(BaseExercise):
         ankle_lift = reliable("ankle")
         body_lift = reliable("body")
         heel_lift = reliable("heel")
+        relative_lift = reliable("relative")
         # Мягкий допуск только для почти полного подъёма, подтверждённого
         # независимыми измерениями тела, лодыжки, пятки и обоими углами.
         corroborated = (use_angles and foot >= cls.NEAR_FOOT_ANGLE
@@ -211,19 +259,44 @@ class CalfRaise(BaseExercise):
                         and ankle_lift is not None and ankle_lift >= .14
                         and body_lift is not None and body_lift >= .18
                         and heel_lift is not None and heel_lift >= .17)
+        # Пятка может достигнуть цели, даже если совмещённый сигнал занижен
+        # ограничением по телу. Не принимаем одну шумную координату: все
+        # дополнительные измерения должны пройти существующую проверку покрытия.
+        heel_supported = (use_angles and foot >= cls.HEEL_SUPPORTED_ANGLE
+                          and ankle >= cls.HEEL_SUPPORTED_ANGLE
+                          and ankle_lift is not None and ankle_lift >= cls.HEEL_SUPPORTED_ANKLE
+                          and body_lift is not None and body_lift >= cls.HEEL_SUPPORTED_BODY
+                          and heel_lift is not None and heel_lift >= cls.TARGET_THRESHOLD
+                          and relative_lift is not None and relative_lift >= cls.HEEL_SUPPORTED_RELATIVE)
+        heel_tolerance = (not high and not rep_missing
+                          and peak_lift >= cls.HEEL_SUPPORTED_MIN and heel_supported)
+        borderline_supported = (use_angles and foot >= cls.BORDERLINE_FOOT_ANGLE
+                                and ankle >= cls.BORDERLINE_ANKLE_ANGLE
+                                and ankle_lift is not None and ankle_lift >= cls.BORDERLINE_ANKLE
+                                and body_lift is not None and body_lift >= cls.BORDERLINE_BODY
+                                and heel_lift is not None and heel_lift >= cls.BORDERLINE_HEEL
+                                and relative_lift is not None and relative_lift >= cls.BORDERLINE_RELATIVE)
+        borderline_tolerance = (not high and not rep_missing
+                                and peak_lift >= cls.BORDERLINE_MIN and borderline_supported)
         tolerance_used = (not high and not rep_missing and use_angles
                           and ((peak_lift >= .17 and not angles_low)
-                               or (peak_lift >= cls.HEIGHT_TOLERANCE_MIN and corroborated)))
+                               or (peak_lift >= cls.HEIGHT_TOLERANCE_MIN and corroborated)
+                               or heel_tolerance or borderline_tolerance))
         # Углы в 2D зависят от ракурса. При достигнутой высоте и
         # согласованных дополнительных сигналах они не должны отменять
         # подтверждённый подъём. Для сомнительных данных проверку сохраняем.
-        angle_override = high and angles_low and not rep_missing and corroborated
+        # Краткий пропуск не отменяет уже подтверждённую полную высоту,
+        # если достоверных данных по всем сигналам всё ещё достаточно.
+        angle_override = high and angles_low and (corroborated or heel_supported) and (
+            not rep_missing or heel_supported)
         good = (high and not angles_low) or tolerance_used or angle_override
         verdict = "correct" if good else ("unassessed" if rep_missing else "incorrect")
         return {"verdict": verdict, "mode": "height+angles" if use_angles else "height-only",
                 "foot": foot, "ankle": ankle, "height_ok": high,
                 "angles_low": angles_low, "missing": rep_missing,
-                "tolerance_used": tolerance_used, "angle_override": angle_override}
+                "tolerance_used": tolerance_used, "angle_override": angle_override,
+                "heel_supported_tolerance": heel_tolerance,
+                "borderline_tolerance": borderline_tolerance}
 
     @staticmethod
     def _foot_angles(row, ref):
@@ -397,7 +470,11 @@ class CalfRaise(BaseExercise):
         for samples in self.samples.values():
             samples.clear()
         self.pending_side = None
-        self.pending_frames = self.return_frames = 0
+        self.pending_frames = self.return_frames = self.soft_return_frames = 0
+        self.pending_start_time = None
+        self.shifted_bottom_rows.clear()
+        self.settled_bottom_rows.clear()
+        self.rebase_pending = False
         if self.rep_start_time is not None:
             self.rep_missing = True
             self.recovery_pending = True
@@ -412,6 +489,134 @@ class CalfRaise(BaseExercise):
             self.invalid_since = workout_time
         self.status = reason + " - show legs"
 
+    def _soft_bottom_geometry(self, side):
+        d = self.details.get(side, {})
+        lift = self.side_lifts.get(side)
+        raw = d.get("motion")
+        return (lift is not None and raw is not None
+                and d.get("motion_mode") == "normal"
+                and abs(lift) <= self.SOFT_RETURN_LIMIT
+                and abs(raw) <= self.SOFT_RETURN_LIMIT
+                and abs(d["ankle"]) <= .05 and abs(d["body"]) <= .055
+                and d["shift"] <= .12)
+
+    def _shifted_bottom(self, side):
+        """Подтверждаем спуск по независимым сигналам тела и пятки.
+
+        Остаточный сигнал лодыжки сам по себе не означает подъём.
+        Без достоверной стопы этот дополнительный путь не применяется.
+        """
+        d = self.details.get(side, {})
+        lift = self.side_lifts.get(side)
+        raw = d.get("motion")
+        heel, toe = d.get("heel"), d.get("toe")
+        if (lift is None or raw is None or heel is None or toe is None
+                or d.get("motion_mode") != "normal"
+                or max(abs(lift), abs(raw)) > self.SHIFTED_RETURN_LIMIT
+                or abs(d["body"]) > .085 or abs(heel) > .085
+                or abs(d["ankle"]) > .20 or abs(toe) > .10
+                or d["shift"] > .18):
+            return False
+        b = self._diag_values["body"]
+        h = self._diag_values["heel"]
+        # Не делим неподвижную позу, верхнее удержание или слабый шум.
+        excursion = self.peak_motion - self.rep_floor
+        # Для низкого подъёма тоже нужен подтверждённый полный цикл;
+        # не требуем от ошибочного повтора амплитуду правильного.
+        motion_drop = max(.025, min(.05, .55 * excursion))
+        body_drop = max(.025, min(.07, .55 * excursion))
+        heel_drop = max(.025, min(.06, .55 * excursion))
+        return (excursion >= self.MIN_CYCLE_RISE
+                and (not self.recovery_pending or self.peak_motion >= self.RECOVERY_MIN_PEAK)
+                and self.peak_motion - max(lift, raw) >= motion_drop
+                and bool(b) and max(b) - d["body"] >= body_drop
+                and bool(h) and max(h) - heel >= heel_drop)
+
+    def _bottom_reference(self, side, samples):
+        """Локальная база только после подтверждённого возврата.
+
+        Сохраняем прежний масштаб и не меняем базу в середине повтора.
+        """
+        ref = self.baselines[side]
+        if len(samples) < self.SHIFTED_RETURN_FRAMES:
+            return None
+        if any(r is None or r.get("angle", 0) < self.KNEE_LIMIT
+               or not all(r.get(k) is not None for k in ("ankle", "hip", "knee", "heel", "toe"))
+               or not .75 <= r.get("shin", 0) / ref["shin"] <= 1.25
+               for r in samples):
+            return None
+        scale = ref["shin"]
+        new = {"shin": scale}
+        for key in ("ankle", "hip", "knee", "heel", "toe"):
+            for axis in (0, 1):
+                values = [r[key][axis] for r in samples]
+                if max(values) - min(values) > .045 * scale:
+                    return None
+            new[key] = tuple(median(r[key][i] for r in samples) for i in (0, 1))
+        return new
+
+    def _settled_reference(self, side, row, now):
+        """Refresh only during a stable bottom pause; never while descending.
+
+        The reference keeps the old scale. Upward refresh is allowed only
+        after a confirmed shifted return, with a nearly flat anchored foot.
+        """
+        ref = self.baselines.get(side, {})
+        d = self.details.get(side, {})
+        samples = self.settled_bottom_rows
+        required = ("ankle", "hip", "knee", "heel", "toe")
+        if (not ref.get("shin") or row is None or not d
+                or not all(row.get(k) is not None and ref.get(k) is not None for k in required)
+                or row.get("angle", 0) < self.KNEE_LIMIT
+                or d.get("motion_mode") != "normal"
+                or not self._anchored_foot(row, ref)
+                or d.get("relative") is None or abs(d["relative"]) > .065
+                or d.get("foot_angle") is None or abs(d["foot_angle"]) > 8
+                or abs(d["body"]) > .10 or abs(d["heel"]) > .10
+                or abs(d["ankle"]) > .20 or d["shift"] > .18):
+            samples.clear()
+            return None
+        # Allow downward corrections, or a residual offset after a completed rep.
+        down_offset = (d["ankle"] <= -self.REBASE_MIN_CHANGE
+                       and (d["heel"] <= -.01 or d["body"] <= -.01))
+        shifted_offset = (self.rebase_pending and self.start_floor[side] > self.RETURN_THRESHOLD
+                          and self.side_lifts.get(side) is not None
+                          and abs(self.side_lifts[side] - self.start_floor[side]) <= .035)
+        if not (down_offset or shifted_offset):
+            samples.clear()
+            return None
+        if samples and now - samples[-1][0] > .12:
+            samples.clear()
+        samples.append((now, row))
+        while samples and now - samples[0][0] > .40:
+            samples.popleft()
+        if len(samples) < 5 or now - samples[0][0] < self.SETTLED_BOTTOM_SEC:
+            return None
+        rows = [r for _, r in samples]
+        scale = ref["shin"]
+        if any(max(r[k][i] for r in rows) - min(r[k][i] for r in rows)
+               > self.SETTLED_BOTTOM_RANGE * scale for k in required for i in (0, 1)):
+            return None
+        new = self._bottom_reference(side, rows)
+        if new is None or max(abs(new[k][1] - ref[k][1]) for k in required) < self.REBASE_MIN_CHANGE * scale:
+            return None
+        return new
+
+    def _start_level(self, side):
+        return self.START_THRESHOLD + self.start_floor[side]
+
+    @staticmethod
+    def _side_quality(row):
+        """Надёжность опорных точек, а не величина подъёма.
+
+        Пятка, носок и плечо желательны для диагностики, но их отсутствие
+        не запрещает подсчёт по надёжным бедру, колену и лодыжке.
+        """
+        core = float(row.get("confidence", 0.0))
+        foot = sum(float(row[k][2]) for k in ("heel", "toe")
+                   if row.get(k) is not None and len(row[k]) >= 3) / 2.0
+        return .80 * core + .15 * foot + .05 * (row.get("lean") is not None)
+
     def process(self, landmarks, workout_time, aspect_ratio=1.0):
         now = workout_time
         self.current_errors = []
@@ -420,19 +625,38 @@ class CalfRaise(BaseExercise):
              and not 0 <= now - self.last_measurement_time < grace)
                 or (self.invalid_since is not None and now - self.invalid_since >= grace)):
             self._clear_tracking()
-        rows = {s: self._measure(landmarks, s, aspect_ratio) for s in self.FOOT_POINTS}
+        # При калибровке сравниваем обе стороны. После выбора даже не
+        # измеряем дальнюю ногу: её исчезновение, скачки и ошибки не влияют
+        # на текущий повтор или оценку техники.
+        if self.stage != "calibrating" and self.tracked_side is None:
+            # Совместимость с уже подготовленной единственной базой.
+            if len(self.baselines) == 1:
+                self.tracked_side = next(iter(self.baselines))
+            else:
+                self._clear_tracking()
+        rows = {s: (self._measure(landmarks, s, aspect_ratio)
+                    if self.tracked_side is None or s == self.tracked_side
+                    else None) for s in self.FOOT_POINTS}
         self.details = {s: {} for s in rows}
         self.side_lifts = {s: None for s in rows}
         self.current_lift = None
         if self.stage == "calibrating":
+            ready = {}
             for s, row in rows.items():
                 ref = self._stable_reference(s, row, now)
                 if ref is not None:
-                    self.baselines[s] = ref
-            if self.baselines:
+                    ready[s] = ref
+            if ready:
+                chosen = max(ready, key=lambda s: median(
+                    self._side_quality(r) for _, r in self.samples[s]))
+                self.tracked_side = chosen
+                self.baselines = {chosen: ready[chosen]}
+                for s in self.FOOT_POINTS:
+                    self.samples[s].clear()
                 self.stage = "down"
                 self.last_measurement_time = now
                 self.status = "Ready - raise heels"
+                print(f"[CalfRaise] Tracking visible side: {chosen}")
             else:
                 self.status = "Stand flat - hold still" if any(rows.values()) else "Show legs to camera"
             return None
@@ -463,38 +687,60 @@ class CalfRaise(BaseExercise):
 
         active = self.stage in ("going_up", "up")
         # В исходной стойке можно восстановить сдвинувшуюся вниз опору
-        # или откалибровать вторую ногу. Во время повтора база неизменна.
+        # выбранной ноги. Вторую сторону не калибруем до потери рабочей.
+        # Во время повтора база неизменна.
         if not active:
-            at_bottom = any(v is not None and abs(v) <= self.RETURN_THRESHOLD for v in self.side_lifts.values())
             for s, row in rows.items():
                 d = self.details[s]
                 ref = self.baselines.get(s)
-                eligible = (ref is None and at_bottom or
-                            ref is not None and bool(d) and
-                            (d["ankle"] < -.035 or d["shift"] > .30)
+                eligible = (s == self.tracked_side and ref is not None and bool(d) and
+                            (d["shift"] > .30 or (d["ankle"] < -.10 and d["body"] < -.08))
                             and d.get("motion_mode") != "foot")
                 if eligible:
                     new_ref = self._stable_reference(s, row, now)
-                    if new_ref is not None:
-                        self.baselines[s] = new_ref
-                        self.history[s].clear()
-                        self.height_history[s].clear()
-                        self.samples[s].clear()
-                        self.side_lifts[s] = None
-                        self.status = "Reference updated - stand flat"
                 else:
                     self.samples[s].clear()
+                    new_ref = self._settled_reference(s, row, now) if s == self.tracked_side else None
+                if new_ref is not None:
+                    self.baselines[s] = new_ref
+                    self.history[s].clear()
+                    self.height_history[s].clear()
+                    self.samples[s].clear()
+                    self.settled_bottom_rows.clear()
+                    self.rebase_pending = False
+                    self.side_lifts[s] = None
+                    self.start_floor[s] = 0.0
+                    self.pending_frames = 0
+                    self.pending_start_time = None
+                    self.pending_side = None
+                    self.status = "Reference updated - stand flat"
+                    print("[CalfRaise] Settled bottom reference updated")
 
         candidates = [s for s, v in self.side_lifts.items() if v is not None]
+        if not active:
+            # После мягкого возврата нужен новый подъём относительно локального
+            # нижнего уровня. Неподвижная стопа не запускает следующий повтор.
+            for s in candidates:
+                if self._soft_bottom_geometry(s):
+                    bottom = max(0.0, self.side_lifts[s], self.details[s]["motion"])
+                    if bottom <= self.RETURN_THRESHOLD:
+                        self.start_floor[s] = 0.0
+                    elif self.start_floor[s] > 0:
+                        self.start_floor[s] = min(self.start_floor[s], bottom)
+            rising = [s for s in candidates
+                      if self.side_lifts[s] >= self._start_level(s)
+                      and self.details[s]["motion"] >= self._start_level(s)]
+            if rising:
+                candidates = rising
         # Ногу фиксируем до конца движения — смена стороны не создаёт скачок.
         if active:
             chosen = self.side
         elif (self.pending_side in candidates and
-              self.side_lifts[self.pending_side] >= self.START_THRESHOLD and
-              self.details[self.pending_side]["motion"] >= self.START_THRESHOLD):
+              self.side_lifts[self.pending_side] >= self._start_level(self.pending_side) and
+              self.details[self.pending_side]["motion"] >= self._start_level(self.pending_side)):
             chosen = self.pending_side
         else:
-            chosen = max(candidates, key=lambda s: (self.side_lifts[s], rows[s]["confidence"])) if candidates else None
+            chosen = self.tracked_side if self.tracked_side in candidates else None
         if chosen is None or chosen not in candidates:
             # Первые два кадра после пропуска нужны для медианного фильтра.
             # Не очищаем их, иначе фильтр никогда не наполнится.
@@ -506,6 +752,8 @@ class CalfRaise(BaseExercise):
                 if active:
                     d = self.details.get(self.side, {})
                     self._posture_on_filtered_frame(d if d.get("posture_valid") else {})
+                    self.soft_return_frames = self.return_frames = 0
+                    self.shifted_bottom_rows.clear()
                 self.last_measurement_time = now
                 return None
             if not active and any(rows[s] is not None and s in self.baselines for s in rows):
@@ -525,16 +773,25 @@ class CalfRaise(BaseExercise):
         backup_used = self.details[chosen]["motion_mode"] == "foot"
         if not active:
             self.status = "Ready - raise heels"
-            if lift >= self.START_THRESHOLD and raw >= self.START_THRESHOLD:
+            if lift >= self._start_level(chosen) and raw >= self._start_level(chosen):
+                if self.pending_side != chosen or self.pending_frames == 0:
+                    self.pending_start_time = now
                 self.pending_frames = self.pending_frames + 1 if self.pending_side == chosen else 1
                 self.pending_side = chosen
                 if self.pending_frames >= self.CONFIRM_FRAMES:
                     self.side = chosen
                     self.stage = "going_up"
-                    self.rep_start_time = now
+                    self.rep_start_time = (self.pending_start_time
+                                           if self.pending_start_time is not None else now)
+                    self.rep_floor = self.start_floor[chosen]
+                    self.rebase_pending = False
+                    self.settled_bottom_rows.clear()
+                    self.shifted_bottom_rows.clear()
                     self._reset_diagnostics()
                     self._collect_diagnostics(chosen)
-                    self.peak_lift = height
+                    self.peak_lift = max(0.0, height)
+                    self.peak_motion = max(lift, raw)
+                    self.soft_return_frames = 0
                     self.rep_missing = backup_used
                     self.recovery_pending = False
                     self.return_frames = 0
@@ -556,17 +813,71 @@ class CalfRaise(BaseExercise):
                         self.status = "Interrupted movement - recalibrate"
                         return None
                     # Флаг оставляем до подтверждения второго кадра возврата.
-                elif lift >= self.START_THRESHOLD and raw >= self.START_THRESHOLD:
+                elif (lift >= self.START_THRESHOLD and raw >= self.START_THRESHOLD
+                      and not self._soft_bottom_geometry(chosen)):
                     self.recovery_pending = False
             self._collect_diagnostics(chosen)
             self.peak_lift = max(self.peak_lift, height)
+            self.peak_motion = max(self.peak_motion, lift)
             self.rep_missing = self.rep_missing or backup_used
             if self.peak_lift >= self.TARGET_THRESHOLD:
                 self.stage = "up"
             self.status = "Lift reached - lower heels" if self.stage == "up" else "Raise heels higher"
             self.return_frames = self.return_frames + 1 if lift <= self.RETURN_THRESHOLD and raw <= self.RETURN_THRESHOLD else 0
-            if self.return_frames >= self.CONFIRM_FRAMES:
-                if now - self.rep_start_time >= self.MIN_REP_DURATION:
+            soft_bottom = (not self.recovery_pending
+                           and self._soft_bottom_geometry(chosen)
+                           and self.peak_motion >= self.SOFT_RETURN_MIN_PEAK
+                           and self.peak_motion - max(lift, raw) >= self.SOFT_RETURN_MIN_DROP)
+            self.soft_return_frames = self.soft_return_frames + 1 if soft_bottom else 0
+            strict_return = self.return_frames >= self.CONFIRM_FRAMES
+            soft_return = self.soft_return_frames >= self.SOFT_RETURN_FRAMES
+            if self._shifted_bottom(chosen):
+                self.shifted_bottom_rows.append(rows[chosen])
+            else:
+                self.shifted_bottom_rows.clear()
+            shifted_return = len(self.shifted_bottom_rows) >= self.SHIFTED_RETURN_FRAMES
+            if strict_return or soft_return or shifted_return:
+                # A negative signal alone is not proof of returning to the floor.
+                d = self.details[chosen]
+                # При уходе из кадра лодыжка может резко уйти вниз и вбок,
+                # хотя пятка ещё поднята. Такой кадр не доказывает возврат.
+                departure = (min(lift, raw) < -.045 and d["ankle"] < -.06
+                             and d["shift"] > .08)
+                # При небольшом движении человек может начать шаг прямо
+                # вперёд/назад почти без бокового сдвига. Даже два кадра
+                # низкого сигнала лодыжки тогда не подтверждают спуск пятки.
+                heel = d.get("heel")
+                heel_values = self._diag_values["heel"]
+                short_departure = (
+                    self.peak_motion - self.rep_floor <= self.SHORT_CYCLE_MAX
+                    and raw <= self.RETURN_THRESHOLD
+                    and d["ankle"] <= -self.DEPARTURE_ANKLE_BELOW
+                    and heel is not None and heel >= self.DEPARTURE_HEEL_ABOVE
+                    and heel - d["ankle"] >= self.DEPARTURE_FOOT_DISAGREEMENT
+                    and bool(heel_values)
+                    and max(heel_values) - heel < self.DEPARTURE_HEEL_MIN_DROP)
+                departure = departure or short_departure
+                plausible_return = (not departure and abs(d["ankle"]) <= .20
+                                    and d["shift"] <= .18 and abs(d["body"]) <= .10)
+                if departure:
+                    self._clear_tracking()
+                    self.status = "Interrupted movement - recalibrate"
+                    return None
+                self.rebase_pending = shifted_return or soft_return
+                self.settled_bottom_rows.clear()
+                if shifted_return and not strict_return and not soft_return:
+                    self.start_floor[chosen] = max(0.0, lift, raw)
+                    print(f"[CalfRaise] Shifted return: lift={lift:.1%}, peak={self.peak_motion:.1%}")
+                elif soft_return and not strict_return:
+                    for s in candidates:
+                        if self._soft_bottom_geometry(s):
+                            self.start_floor[s] = max(0.0, self.side_lifts[s], self.details[s]["motion"])
+                    print(f"[CalfRaise] Soft return: lift={lift:.1%}, peak={self.peak_motion:.1%}")
+                else:
+                    self.start_floor[chosen] = 0.0
+                # Амплитуда цикла отделена от порога качества 18%.
+                if (plausible_return and now - self.rep_start_time >= self.MIN_REP_DURATION
+                        and self.peak_motion - self.rep_floor >= self.MIN_CYCLE_RISE):
                     before = self.errors
                     self.counter += 1
                     self.last_rep_side = self.side
@@ -603,11 +914,14 @@ class CalfRaise(BaseExercise):
                     self._record_rep_quality(before, verdict != "unassessed" and knee_verdict != "unassessed"
                                              and lean_verdict != "unassessed")
                 else:
-                    self.status = "Movement too short - ignored"
+                    self.status = ("Movement too short - ignored" if plausible_return
+                                   else "Interrupted movement - ignored")
                 self.stage = "down"
                 self.side = self.pending_side = None
                 self.rep_start_time = None
                 self.recovery_pending = False
-                self.pending_frames = self.return_frames = 0
-                self.peak_lift = 0.0
+                self.pending_frames = self.return_frames = self.soft_return_frames = 0
+                self.peak_lift = self.peak_motion = 0.0
+                self.pending_start_time = None
+                self.shifted_bottom_rows.clear()
         return 100 * lift
