@@ -26,10 +26,8 @@ EXERCISE_NAMES = {
     9: "Подъёмы на носки",
     10: "Разведение гантелей",
     11: "Подъёмы ног лёжа",
-    12: "Альпинист",
-    13: "Супермен",
-    14: "Сгибание рук с гантелями",
-    15: "Велосипед",
+    12: "«Супермен»",
+    13: "Сгибание рук с гантелями",
 }
 
 
@@ -44,7 +42,6 @@ def _exercise_classes() -> dict[int, type]:
     if model_dir not in sys.path:
         sys.path.append(model_dir)
     from exercises import (
-        BicycleCrunch,
         CalfRaise,
         Crunch,
         DumbbellCurl,
@@ -52,7 +49,6 @@ def _exercise_classes() -> dict[int, type]:
         LateralRaise,
         LegRaise,
         Lunge,
-        MountainClimber,
         Plank,
         PushUp,
         ReverseLunge,
@@ -73,10 +69,8 @@ def _exercise_classes() -> dict[int, type]:
         9: CalfRaise,
         10: LateralRaise,
         11: LegRaise,
-        12: MountainClimber,
-        13: Superman,
-        14: DumbbellCurl,
-        15: BicycleCrunch,
+        12: Superman,
+        13: DumbbellCurl,
     }
 
 
@@ -125,7 +119,7 @@ async def handle_live_workout(websocket: WebSocket) -> None:
     try:
         start = LiveStart.model_validate(raw_start)
     except ValidationError:
-        await websocket.send_json({"detail": "Expected token and exercise_id from 1 to 15"})
+        await websocket.send_json({"detail": "Expected token and exercise_id from 1 to 13"})
         await websocket.close(code=1008)
         return
     if not await _token_is_valid(start.token):

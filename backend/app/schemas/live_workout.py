@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 # Первое сообщение живой тренировки: токен и номер упражнения.
 class LiveStart(BaseModel):
     token: str
-    exercise_id: int = Field(ge=1, le=15)
+    exercise_id: int = Field(ge=1, le=13)
 
 
 # Одна точка тела в долях кадра, от 0 до 1.
