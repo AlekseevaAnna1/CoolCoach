@@ -11,3 +11,4 @@ aiosmtplib
 truststore
 numpy
 openai
+requests

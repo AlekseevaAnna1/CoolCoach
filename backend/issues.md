@@ -94,3 +94,19 @@
 - `WS /workouts/live`, приседание, `stop` — `counter` 0, `duration_sec` 2, пустой список ошибок для базы
 - `WS /workouts/live`, упражнение 12, пустые точки — `counter` 0, `errors` пустой, `speech` пустой
 - `WS /workouts/live`, упражнение 12, `stop` — `counter` 0, `duration_sec` 0, пустой список ошибок для базы
+
+## 15 декабря 2026, сессия AI
+
+Повод: сокет переведён на `WorkoutSession` и `VoiceCoach`. Сервер `http://127.0.0.1:8000`, пользователь `test_user@example.com`. Ключей RouterAI и Fish Audio в окружении нет.
+
+Сценарий: вход, сброс пароля для неизвестного адреса, номер упражнения 14, кадр приседания с шириной и высотой кадра, `stop`, подтверждение двух MP3.
+
+Ошибок нет.
+
+- `POST /auth/login` — 200
+- `POST /auth/password-reset` для неизвестного email — 404, `detail`: `No user with this email was found`
+- `WS /workouts/live`, `exercise_id` 14 — `detail`: `Expected token and exercise_id from 1 to 13`
+- `WS /workouts/live`, старт упражнения 1 — событие `audio_offer`, `kind` `coach`
+- `WS /workouts/live`, 33 точки — `counter` 0, `errors` пустой, `speech` пустой
+- `WS /workouts/live`, `stop` — `workout_finished`, `exercise_id` 1, `total_reps` 0, `duration_sec` 0, пустой список ошибок
+- затем события `summary_generating`, ещё один `audio_offer` и `summary_failed` с причиной `llm_disabled_or_empty_workout`

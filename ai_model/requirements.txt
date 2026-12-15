@@ -1,0 +1,11 @@
+# CoolCoach V23: direct dependencies for the active AI pipeline.
+# Versions taken from the supplied pip freeze; clean installation not tested.
+# Install in a separate environment. Do not install both OpenCV variants.
+numpy==2.2.6
+opencv-contrib-python==5.0.0.93
+mediapipe==1.1.1
+openai==3.68.0
+python-dotenv==1.2.2
+requests==2.34.2
+pygame==2.6.1
+# Legacy tts_agent.py is not part of the active Fish Audio pipeline.

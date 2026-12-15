@@ -1,0 +1,107 @@
+{
+  "note": "Демонстрационные started_at и UUID, статистика из контрольных журналов.",
+  "plank": {
+    "workout": {
+      "exercise_id": 6,
+      "started_at": "2026-12-14T20:00:00+00:00",
+      "duration_sec": 59,
+      "total_reps": 47,
+      "errors": [
+        {
+          "error_type": "plank_hips_sagging",
+          "error_count": 1,
+          "first_occurred_sec": 4
+        },
+        {
+          "error_type": "plank_hips_too_high",
+          "error_count": 16,
+          "first_occurred_sec": 35
+        }
+      ]
+    },
+    "statistics": {
+      "exercise_id": 6,
+      "exercise_name": "Планка",
+      "result_type": "duration",
+      "duration_sec": 59,
+      "hold_seconds": 47,
+      "good_seconds": 27,
+      "bad_seconds": 17,
+      "unassessed_seconds": 3,
+      "longest_hold": 47,
+      "longest_correct_hold": 17,
+      "errors": 17,
+      "session_errors": [
+        {
+          "session_id": "test-uuid",
+          "error_type": "plank_hips_sagging",
+          "error_count": 1,
+          "first_occurred_sec": 4
+        },
+        {
+          "session_id": "test-uuid",
+          "error_type": "plank_hips_too_high",
+          "error_count": 16,
+          "first_occurred_sec": 35
+        }
+      ],
+      "ai_session_id": "test-uuid",
+      "local_exercise_id": 6,
+      "unit": "seconds",
+      "total_reps": 47,
+      "correct_reps": 27,
+      "incorrect_reps": 17,
+      "unassessed_reps": 3,
+      "started_at": "2026-12-14T20:00:00+00:00"
+    }
+  },
+  "curl": {
+    "workout": {
+      "exercise_id": 14,
+      "started_at": "2026-12-14T20:00:00+00:00",
+      "duration_sec": 71,
+      "total_reps": 20,
+      "errors": [
+        {
+          "error_type": "elbows_flared",
+          "error_count": 2,
+          "first_occurred_sec": 28
+        },
+        {
+          "error_type": "curl_not_high_enough",
+          "error_count": 1,
+          "first_occurred_sec": 32
+        }
+      ]
+    },
+    "statistics": {
+      "exercise_id": 14,
+      "exercise_name": "Сгибание рук с гантелями",
+      "result_type": "repetitions",
+      "duration_sec": 71,
+      "total_reps": 20,
+      "correct_reps": 7,
+      "incorrect_reps": 2,
+      "unassessed_reps": 11,
+      "errors": 3,
+      "session_errors": [
+        {
+          "session_id": "demo-curl",
+          "error_type": "elbows_flared",
+          "error_count": 2,
+          "first_occurred_sec": 28
+        },
+        {
+          "session_id": "demo-curl",
+          "error_type": "curl_not_high_enough",
+          "error_count": 1,
+          "first_occurred_sec": 32
+        }
+      ],
+      "ai_session_id": "demo-curl",
+      "local_exercise_id": 13,
+      "unit": "repetitions",
+      "started_at": "2026-12-14T20:00:00+00:00"
+    }
+  }
+}
