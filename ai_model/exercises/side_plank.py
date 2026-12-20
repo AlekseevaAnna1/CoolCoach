@@ -65,6 +65,7 @@ class SidePlank(BaseExercise):
         self.elbow_shift = None
         self.active = {code: False for code in self.LABELS}
         self.pending = {}
+        self._known_states = set()
         self.events = []
         # Секундные блоки строим по общему времени удержания, без отдыха.
         self.last_states = None
@@ -212,6 +213,7 @@ class SidePlank(BaseExercise):
         self.elbow_history.clear()
         self.elbow_shift = None
         self.pending.clear()
+        self._known_states.clear()
         self.hip_offset = self.head_align = self.body_angle = None
         self.last_quality = None
         self.last_states = None
@@ -235,27 +237,33 @@ class SidePlank(BaseExercise):
         # Подтверждаем состояние; запись ошибок выполняется только в конце секунды.
         if violation is None:
             self.pending.pop(code, None)
+            self._known_states.discard(code)
             return None
         if violation == self.active[code]:
             self.pending.pop(code, None)
+            self._known_states.add(code)
             return violation
+        # При смене состояния сохраняем предыдущую подтвержденную оценку.
+        # После пропуска данных не переносим старую оценку без подтверждения.
         old = self.pending.get(code)
         if old is None or old[0] != violation:
             self.pending[code] = (violation, now, 1)
-            return None
+            return self.active[code] if code in self._known_states else None
         target, since, frames = old
         frames += 1
         self.pending[code] = (target, since, frames)
         if frames >= 3 and now - since >= self.CONFIRM_SEC - 1e-9:
             self.active[code] = target
             self.pending.pop(code, None)
+            self._known_states.add(code)
             return target
-        return None
+        return self.active[code] if code in self._known_states else None
 
     def _accumulate_second(self, start, dt, states, side):
         """Полная секунда удержания = одно условное повторение.
 
-        Как в Plank: нарушение подтверждено на обоих концах интервала;
+        Как в Plank: используем предыдущее подтвержденное состояние,
+        если текущая проверка тоже достоверна;
         каждый тип ошибки учитывается один раз при >= 0.5 с нарушения.
         При отсутствии ошибки нужно >= 0.5 с полностью правильной техники,
         иначе секунда считается непроверенной. Остатки времени удержания
@@ -263,8 +271,8 @@ class SidePlank(BaseExercise):
         """
         eps = 1e-9
         confirmed = [code for code in self.LABELS
-                     if self.last_states.get(code) is True and states.get(code) is True]
-        all_good = all(self.last_states.get(code) is False and states.get(code) is False
+                     if self.last_states.get(code) is True and states.get(code) is not None]
+        all_good = all(self.last_states.get(code) is False and states.get(code) is not None
                        for code in self.LABELS)
         while dt > eps:
             part = min(dt, 1.0 - self._second_elapsed)
@@ -295,7 +303,7 @@ class SidePlank(BaseExercise):
                 times = ", ".join(f"{code}={duration:.2f} с"
                                   for code, (_, duration) in self._second_errors.items()) or "нет"
                 print(f"[Боковая планка, секунда {self.counter}] {result} | "
-                      f"{sides} | нарушения: {times}")
+                      f"{sides} | Good={self._second_good_time:.2f} с | нарушения: {times}")
                 self._second_elapsed = 0.0
                 self._second_errors.clear()
                 self._second_good_time = 0.0
@@ -370,14 +378,15 @@ class SidePlank(BaseExercise):
         quality = "bad" if any(v is True for v in states.values()) else (
             "good" if all(v is False for v in states.values()) else "unassessed")
         # Интервал учитывается только между двумя подтвержденными кадрами позы.
-        # На границах качества используем N/A, не приписываем весь интервал ошибке.
+        # Интервал относится к предыдущему подтвержденному состоянию,
+        # если текущий кадр также содержит достоверную оценку этой проверки.
         if self.stage == "holding" and self.last_time is not None and self.last_quality is not None:
             dt = workout_time - self.last_time
             if 0 <= dt <= self.MAX_GAP:
                 if self.last_states is not None:
-                    same_error = any(self.last_states.get(c) is True and states.get(c) is True
+                    same_error = any(self.last_states.get(c) is True and states.get(c) is not None
                                      for c in self.LABELS)
-                    both_good = all(self.last_states.get(c) is False and states.get(c) is False
+                    both_good = all(self.last_states.get(c) is False and states.get(c) is not None
                                     for c in self.LABELS)
                     bucket = "bad" if same_error else "good" if both_good else "unassessed"
                 else:

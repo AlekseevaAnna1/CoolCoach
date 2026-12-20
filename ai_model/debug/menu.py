@@ -34,14 +34,14 @@ def choose_exercise():
     else:
         exercise = ExerciseClass()
     if isinstance(exercise, ReverseLunge):
-        expected = "revlunge-posture-v3"
+        expected = "revlunge-posture-v4"
         actual = getattr(exercise, "POSTURE_VERSION", "unknown")
         print(f"[ReverseLunge] main={expected} exercises={actual}", flush=True)
         print(f"[ReverseLunge] exercises.py: {sys.modules[ReverseLunge.__module__].__file__}", flush=True)
         if actual != expected:
             raise SystemExit("ReverseLunge: replace both main.py and exercises.py with matching versions")
     if isinstance(exercise, CalfRaise):
-        expected = "calfraise-v18"
+        expected = "calfraise-v21"
         actual = getattr(exercise, "VERSION", "unknown")
         print(f"[CalfRaise] main={expected} exercises={actual}", flush=True)
         if actual != expected:

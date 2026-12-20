@@ -9,6 +9,12 @@ from .base import BaseExercise
 class Superman(BaseExercise):
     """Bird dog: opposite arm/leg reach from quadruped, one return = one rep."""
     VERSION = "superman-birddog-v5"
+    PATCH_VERSION = "superman-birddog-v6"
+    READY_SEC = .8
+    READY_SHIFT = .12
+    READY_SCALE = .15
+    FRAME_SHIFT = .30
+    FRAME_SCALE = .25
     SIDES = {"left": (11, 13, 15, 23, 25, 27),
              "right": (12, 14, 16, 24, 26, 28)}
     VISIBILITY = .35
@@ -58,7 +64,8 @@ class Superman(BaseExercise):
         self.details = {}
         self.current_errors = []
         self.history = {k: deque(maxlen=3) for k in self._keys()}
-        self.calibration = deque(maxlen=8)
+        self.calibration = deque(maxlen=120)
+        self.pose_previous = None
         self.last_time = self.invalid_since = None
         self.pending = self.return_run = 0
         self.rep_started = None
@@ -200,6 +207,21 @@ class Superman(BaseExercise):
                                      "wrist_reach":wrist_reach,"wrist_motion":wrist_motion}
         return rows
 
+    def _pose_geometry(self, landmarks, aspect):
+        points = [self._point(landmarks, i, aspect) for i in (11, 12, 23, 24)]
+        if any(p is None for p in points):
+            return None
+        sh = tuple((a+b)/2 for a,b in zip(*points[:2]))
+        hip = tuple((a+b)/2 for a,b in zip(*points[2:]))
+        scale = math.dist(sh, hip)
+        return (sh, hip, scale) if scale >= .035 else None
+
+    @staticmethod
+    def _stable_pose(a, b, shift, scale):
+        return (a is not None and b is not None
+                and abs(b[2]/a[2]-1) <= scale
+                and max(math.dist(a[0], b[0]), math.dist(a[1], b[1])) <= shift*a[2])
+
     def _rest(self,row):
         return row is not None and ((self.RETURN <= row["motion"] <= 130 and row["down"] >= .60) or (row["down"] >= .85 and abs(row["reach"]) <= .30))
 
@@ -225,6 +247,9 @@ class Superman(BaseExercise):
         self.details={}
         self.pending=self.return_run=0
         self.calibration.clear()
+        self.pose_previous = None
+        if self.stage == "ready":
+            self.stage = "waiting"
         for h in self.history.values(): h.clear()
         self.move_runs=dict.fromkeys(self._keys(),0)
         if self.stage=="active": self.samples.append({})
@@ -382,6 +407,14 @@ class Superman(BaseExercise):
         if not rows:
             self.tracking_missing(workout_time)
             return None
+        geometry = self._pose_geometry(landmarks, aspect_ratio)
+        if (geometry is not None and self.pose_previous is not None
+                and not self._stable_pose(self.pose_previous, geometry, self.FRAME_SHIFT, self.FRAME_SCALE)):
+            if self.stage == "active": self.discarded += 1
+            self.tracking_lost()
+            self.status = "Camera or torso shifted - recalibrate"
+            return None
+        self.pose_previous = geometry
         self.invalid_since=None
         self.last_time=workout_time
         for k,h in self.history.items():
@@ -392,9 +425,11 @@ class Superman(BaseExercise):
         moving={k for k,r in rows.items() if len(self.history[k])==3 and median(self.history[k])<=self.START and self._moving(r)}
         angle=min((r["motion"] for r in rows.values()),default=None)
         if self.stage=="waiting":
-            if neutral:
-                self.calibration.append(None)
-                if len(self.calibration)>=5:
+            if neutral and geometry is not None:
+                if self.calibration and not self._stable_pose(self.calibration[0][1], geometry, self.READY_SHIFT, self.READY_SCALE):
+                    self.calibration.clear()
+                self.calibration.append((workout_time, geometry))
+                if len(self.calibration)>=5 and workout_time-self.calibration[0][0]>=self.READY_SEC:
                     self.stage="ready"
                     self.status="Ready - opposite arm and leg"
             else: self.calibration.clear()
@@ -430,8 +465,16 @@ class Superman(BaseExercise):
             returned=bool(self.moved) and self.moved<=resting and neutral and all(len(self.history[k])==3 and (median(self.history[k])>=self.RETURN or (rows[k]["down"]>=.85 and abs(rows[k]["reach"])<=.30)) for k in self.moved)
             self.return_run=self.return_run+1 if returned else 0
             if self.return_run>=2:
-                if workout_time-self.rep_started>=self.MIN_DURATION: self._finish(workout_time)
-                else: self.discarded+=1
+                # Require sustained evidence of an actual reach, not merely
+                # a transient motion signal. One limb is enough: missing or
+                # intentionally low opposite limbs remain assessable errors.
+                confirmed = any(self._run([
+                    (self._arm_evidence(r.get(k)) if k[0] == "arm" else self._moving(r.get(k)))
+                    for r in self.samples]) >= 3 for k in self.moved)
+                if workout_time-self.rep_started>=self.MIN_DURATION and confirmed:
+                    self._finish(workout_time)
+                else:
+                    self.discarded+=1
                 self.stage="ready"
                 self.pending=self.return_run=0
                 self.samples=[]

@@ -10,10 +10,15 @@ class CalfRaise(BaseExercise):
     """Подъёмы на носки на ровном полу; фронтальный или боковой ракурс.
 
     Основной сигнал — вертикальный подъём лодыжки при подъёме тела.
-    Пятка/носок — дополнительный сигнал, а не обязательное условие.
+    Для подсчёта требуется подтверждение подъёма пятки относительно носка.
     Все расстояния нормируются на длину голени в исходной стойке.
     """
-    VERSION = "calfraise-v18"
+    VERSION = "calfraise-v20"  # Совместимость с проверкой версии в runner
+    PATCH_VERSION = "calfraise-v24"
+    PROFILE_BODY = .17
+    PROFILE_RELATIVE = .13
+    PROFILE_FOOT = 18.0
+    PROFILE_ANKLE = 21.0
     LEAN_LIMIT = 12.0
     LEAN_MIN_FILTERED = 5
     LEAN_MIN_COVERAGE = 0.60
@@ -25,17 +30,17 @@ class CalfRaise(BaseExercise):
     KNEE_CONFIRM_FRAMES = 3
     POINT_VISIBILITY = 0.40
     START_THRESHOLD = 0.025
-    TARGET_THRESHOLD = 0.18
+    TARGET_THRESHOLD = 0.14
     HEIGHT_TOLERANCE_MIN = 0.16
     # Дополнительный допуск для боковой проекции: пятка действительно
-    # поднялась на целевые 18%, а остальные сигналы подтверждают движение.
+    # поднялась на целевую высоту, а остальные сигналы подтверждают движение.
     HEEL_SUPPORTED_MIN = 0.155
     HEEL_SUPPORTED_ANKLE = 0.145
     HEEL_SUPPORTED_BODY = 0.15
     HEEL_SUPPORTED_RELATIVE = 0.12
     HEEL_SUPPORTED_ANGLE = 20.0
     # Пограничный подъём при согласованных сигналах (боковой ракурс).
-    # Порог 18% остаётся основным; это узкий дополнительный допуск.
+    # Основной порог остаётся главным; это узкий дополнительный допуск.
     BORDERLINE_MIN = .155
     BORDERLINE_ANKLE = .15
     BORDERLINE_BODY = .20
@@ -46,8 +51,8 @@ class CalfRaise(BaseExercise):
     NEAR_FOOT_ANGLE = 20.0
     NEAR_ANKLE_ANGLE = 14.0
     # Экспериментальные пороги по журналам реальной камеры.
-    FOOT_ANGLE_TARGET = 38.0
-    ANKLE_ANGLE_TARGET = 30.0
+    FOOT_ANGLE_TARGET = 36.0
+    ANKLE_ANGLE_TARGET = 28.0
     ANGLE_MIN_FILTERED = 5
     ANGLE_MIN_COVERAGE = 0.60
     RETURN_THRESHOLD = 0.018
@@ -61,6 +66,11 @@ class CalfRaise(BaseExercise):
     SHIFTED_RETURN_LIMIT = .10
     SHIFTED_RETURN_FRAMES = 4
     MIN_CYCLE_RISE = .05
+    ATTEMPT_HEEL = .035
+    ATTEMPT_RELATIVE = .035
+    ATTEMPT_FOOT_ANGLE = 7.0
+    ATTEMPT_CONFIRM = 4
+    ATTEMPT_WINDOW = 8
     # Короткий цикл при шаге из исходной стойки: лодыжка ниже базы,
     # а пятка ещё поднята и не вернулась вниз. Не считаем это подъёмом.
     SHORT_CYCLE_MAX = .12
@@ -133,6 +143,11 @@ class CalfRaise(BaseExercise):
     DIAGNOSTIC_KEYS = ("ankle", "body", "heel", "relative", "foot_angle", "ankle_angle")
 
     def _reset_diagnostics(self):
+        self._attempt_run = 0
+        self._geometry_rejected = 0
+        self._angle_rejected = 0
+        self._attempt_confirmed = False
+        self._attempt_history = deque(maxlen=self.ATTEMPT_WINDOW)
         self._diag_frames = 0
         self._diag_history = {k: deque(maxlen=3) for k in self.DIAGNOSTIC_KEYS}
         self._diag_values = {k: [] for k in self.DIAGNOSTIC_KEYS}
@@ -213,6 +228,7 @@ class CalfRaise(BaseExercise):
         d = self.details.get(side, {})
         self._collect_knee(d.get("angle"))
         self._collect_lean(d.get("lean"))
+        self._update_attempt(d)
         for key in self.DIAGNOSTIC_KEYS:
             value = d.get(key)
             h = self._diag_history[key]
@@ -223,6 +239,68 @@ class CalfRaise(BaseExercise):
             if len(h) == 3:
                 self._diag_values[key].append(median(h))
 
+    def _update_attempt(self, d):
+        # Подтверждаем согласованную динамику, не увеличивая порог амплитуды.
+        if self._attempt_confirmed:
+            return
+        if not d.get("geometry_ok", False):
+            self._geometry_rejected += 1
+            self._attempt_history.clear()
+            self._attempt_run = 0
+            return
+        keys = ("heel", "relative", "hip_lift", "ankle", "toe_shift")
+        if any(d.get(k) is None or not math.isfinite(d[k]) for k in keys):
+            self._attempt_history.clear()
+            self._attempt_run = 0
+            return
+        if self._attempt_history:
+            prev = self._attempt_history[-1]
+            # Одиночный скачок точки не должен подтверждать попытку.
+            if any(abs(d[k] - prev[k]) > .12 for k in keys):
+                self._attempt_history.clear()
+                self._attempt_run = 0
+        self._attempt_history.append(dict(d))
+        evidence = self._heel_attempt(d)
+        self._attempt_run = self._attempt_run + 1 if evidence else 0
+        if self._attempt_run < self.ATTEMPT_CONFIRM:
+            return
+        rows = list(self._attempt_history)
+        # Сравниваем ранние и поздние кадры: допускаем как подъём,
+        # так и опускание, без обязательной задержки в верхней точке.
+        for i in range(len(rows) - 3):
+            for j in range(i + 2, len(rows)):
+                a, b = rows[i], rows[j]
+                for direction in (1, -1):
+                    if (direction * (b["relative"] - a["relative"]) >= .012
+                            and direction * (b["heel"] - a["heel"]) >= .010
+                            and direction * (b["hip_lift"] - a["hip_lift"]) >= .008
+                            and direction * (b["ankle"] - a["ankle"]) >= .006):
+                        # Проверяем направление углов, а не минимальную амплитуду.
+                        # Недоступный угол не заменяем вымышленным значением.
+                        if any(a.get(k) is not None and b.get(k) is not None
+                               and direction * (b[k] - a[k]) < -2.0
+                               for k in ("foot_angle", "ankle_angle")):
+                            self._angle_rejected += 1
+                            continue
+                        self._attempt_confirmed = True
+                        print(f"[CalfRaise] V24 attempt confirmed: geometry_rejected={self._geometry_rejected}, angle_rejected={self._angle_rejected}, foot={b.get('foot_angle')}, ankle={b.get('ankle_angle')}")
+                        return
+
+    @classmethod
+    def _heel_attempt(cls, d):
+        heel, relative, toe = (d.get(k) for k in ("heel", "relative", "toe"))
+        if any(v is None or not math.isfinite(v) for v in (heel, relative, toe)):
+            return False
+        if heel < cls.ATTEMPT_HEEL or relative < cls.ATTEMPT_RELATIVE or abs(toe) > .06:
+            return False
+        if d.get("toe_shift") is None or d["toe_shift"] > .08 or d.get("hip_lift", 0) < .025 or d.get("ankle", 0) < .025:
+            return False
+        foot = d.get("foot_angle")
+        # Front view may not provide a usable foot angle. Require stronger
+        # relative heel motion in that case rather than ankle motion alone.
+        return (relative >= .055 if foot is None else
+                math.isfinite(foot) and foot >= cls.ATTEMPT_FOOT_ANGLE)
+
     def _save_diagnostics(self):
         self.last_rep_diagnostics = {
             k: {"peak": max(v) if v else None, "valid": len(v), "frames": self._diag_frames}
@@ -231,7 +309,7 @@ class CalfRaise(BaseExercise):
 
     @classmethod
     def _height_verdict(cls, peak_lift, diagnostics, rep_missing=False):
-        """Основной порог 18%; условный допуск по надёжным сигналам пятки.
+        """Основной порог 14%; условный допуск по надёжным сигналам пятки.
         При пропусках допускается только уже подтверждённая полная высота,
         а не пограничный подъём.
         """
@@ -279,7 +357,7 @@ class CalfRaise(BaseExercise):
         borderline_tolerance = (not high and not rep_missing
                                 and peak_lift >= cls.BORDERLINE_MIN and borderline_supported)
         tolerance_used = (not high and not rep_missing and use_angles
-                          and ((peak_lift >= .17 and not angles_low)
+                          and ((peak_lift >= cls.TARGET_THRESHOLD and not angles_low)
                                or (peak_lift >= cls.HEIGHT_TOLERANCE_MIN and corroborated)
                                or heel_tolerance or borderline_tolerance))
         # Углы в 2D зависят от ракурса. При достигнутой высоте и
@@ -287,14 +365,25 @@ class CalfRaise(BaseExercise):
         # подтверждённый подъём. Для сомнительных данных проверку сохраняем.
         # Краткий пропуск не отменяет уже подтверждённую полную высоту,
         # если достоверных данных по всем сигналам всё ещё достаточно.
-        angle_override = high and angles_low and (corroborated or heel_supported) and (
+        projection_supported = (not rep_missing and use_angles and foot >= 15.0
+                                and ankle >= 25.0 and ankle_lift is not None and ankle_lift >= .14
+                                and body_lift is not None and body_lift >= .14
+                                and heel_lift is not None and heel_lift >= .13
+                                and relative_lift is not None and relative_lift >= .11)
+        angle_override = high and angles_low and (corroborated or heel_supported or projection_supported) and (
             not rep_missing or heel_supported)
-        good = (high and not angles_low) or tolerance_used or angle_override
+        # Альтернативная оценка при заниженной проекции лодыжки.
+        profile_supported = (not rep_missing and use_angles
+                             and body_lift is not None and body_lift >= cls.PROFILE_BODY
+                             and relative_lift is not None and relative_lift >= cls.PROFILE_RELATIVE
+                             and foot >= cls.PROFILE_FOOT and ankle >= cls.PROFILE_ANKLE)
+        good = (high and not angles_low) or tolerance_used or angle_override or profile_supported
         verdict = "correct" if good else ("unassessed" if rep_missing else "incorrect")
         return {"verdict": verdict, "mode": "height+angles" if use_angles else "height-only",
                 "foot": foot, "ankle": ankle, "height_ok": high,
                 "angles_low": angles_low, "missing": rep_missing,
-                "tolerance_used": tolerance_used, "angle_override": angle_override,
+                "tolerance_used": tolerance_used or profile_supported, "angle_override": angle_override,
+                 "profile_supported": profile_supported,
                 "heel_supported_tolerance": heel_tolerance,
                 "borderline_tolerance": borderline_tolerance}
 
@@ -403,8 +492,25 @@ class CalfRaise(BaseExercise):
         lift = min(lift, body + .015)
         shift = abs(row["ankle"][0] - ref["ankle"][0]) / scale
         foot_angle, ankle_angle = self._foot_angles(row, ref)
-        return {"ankle": ankle, "body": body, "heel": heel, "relative": relative,
-                "toe": toe, "lift": lift, "shift": shift, "angle": row["angle"],
+        # Сравниваем длины в плоскости кадра с локальной базой.
+        # Допуск широкий: перспектива и поворот стопы меняют проекцию.
+        geometry_ok = True
+        for a, b, tolerance in (("knee", "ankle", .22), ("heel", "toe", .30),
+                                ("ankle", "toe", .35), ("ankle", "heel", .40)):
+            if any(p is None for p in (row[a], row[b], ref[a], ref[b])):
+                geometry_ok = False
+                break
+            base_length = math.dist(ref[a][:2], ref[b][:2])
+            current_length = math.dist(row[a][:2], row[b][:2])
+            # Короткая проекция не даёт надёжного отношения длин.
+            if base_length >= .10 * scale and abs(current_length - base_length) > max(.035 * scale, tolerance * base_length):
+                geometry_ok = False
+                break
+        return {"geometry_ok": geometry_ok, "ankle": ankle, "body": body, "heel": heel, "relative": relative,
+                "toe": toe, "hip_lift": hip,
+                "toe_shift": (math.dist(row["toe"][:2], ref["toe"]) / scale
+                              if row["toe"] is not None and ref["toe"] is not None else None),
+                "lift": lift, "shift": shift, "angle": row["angle"],
                 "foot_angle": foot_angle, "ankle_angle": ankle_angle, "lean": row["lean"]}
 
     @staticmethod
@@ -454,6 +560,8 @@ class CalfRaise(BaseExercise):
 
     def _posture_on_filtered_frame(self, d):
         # Сохраняем независимые измерения техники при фильтрации сигнала движения.
+        self._attempt_run = 0
+        self._attempt_history.clear()
         self._diag_frames += 1
         self._collect_knee(d.get("angle"))
         self._collect_lean(d.get("lean"))
@@ -820,7 +928,13 @@ class CalfRaise(BaseExercise):
             self.peak_lift = max(self.peak_lift, height)
             self.peak_motion = max(self.peak_motion, lift)
             self.rep_missing = self.rep_missing or backup_used
-            if self.peak_lift >= self.TARGET_THRESHOLD:
+            live_diagnostics = {
+                k: {"peak": max(v) if v else None, "valid": len(v), "frames": self._diag_frames}
+                for k, v in self._diag_values.items()
+            }
+            live_height = self._height_verdict(self.peak_lift, live_diagnostics, self.rep_missing)
+            if self.peak_lift >= self.TARGET_THRESHOLD or (
+                    self._attempt_confirmed and live_height["profile_supported"]):
                 self.stage = "up"
             self.status = "Lift reached - lower heels" if self.stage == "up" else "Raise heels higher"
             self.return_frames = self.return_frames + 1 if lift <= self.RETURN_THRESHOLD and raw <= self.RETURN_THRESHOLD else 0
@@ -875,9 +989,10 @@ class CalfRaise(BaseExercise):
                     print(f"[CalfRaise] Soft return: lift={lift:.1%}, peak={self.peak_motion:.1%}")
                 else:
                     self.start_floor[chosen] = 0.0
-                # Амплитуда цикла отделена от порога качества 18%.
+                # Амплитуда цикла отделена от порога качества 14%.
                 if (plausible_return and now - self.rep_start_time >= self.MIN_REP_DURATION
-                        and self.peak_motion - self.rep_floor >= self.MIN_CYCLE_RISE):
+                        and self.peak_motion - self.rep_floor >= self.MIN_CYCLE_RISE
+                        and self._attempt_confirmed):
                     before = self.errors
                     self.counter += 1
                     self.last_rep_side = self.side
@@ -914,8 +1029,12 @@ class CalfRaise(BaseExercise):
                     self._record_rep_quality(before, verdict != "unassessed" and knee_verdict != "unassessed"
                                              and lean_verdict != "unassessed")
                 else:
-                    self.status = ("Movement too short - ignored" if plausible_return
+                    self.status = ("Heel lift not confirmed - ignored" if not self._attempt_confirmed
+                                   else "Movement too short - ignored" if plausible_return
                                    else "Interrupted movement - ignored")
+                    if not self._attempt_confirmed:
+                        self.current_errors = []
+                        print(f"[CalfRaise] V24 ignored: heel lift not confirmed; geometry_rejected={self._geometry_rejected}, angle_rejected={self._angle_rejected}")
                 self.stage = "down"
                 self.side = self.pending_side = None
                 self.rep_start_time = None
@@ -924,4 +1043,6 @@ class CalfRaise(BaseExercise):
                 self.peak_lift = self.peak_motion = 0.0
                 self.pending_start_time = None
                 self.shifted_bottom_rows.clear()
+        if self.rep_start_time is not None and not self._attempt_confirmed:
+            self.current_errors = []
         return 100 * lift

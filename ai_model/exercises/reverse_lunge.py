@@ -22,7 +22,11 @@ class ReverseLunge(BaseExercise):
     MIN_MOVEMENT_TIME = 0.25
     LEAN_LIMIT = 25.0
     BACK_KNEE_LIMIT = 115.0
-    POSTURE_VERSION = "revlunge-posture-v3"
+    POSTURE_VERSION = "revlunge-posture-v4"
+    ATTEMPT_ANGLE = 155.0
+    MIN_HIP_DROP = .045
+    MAX_REAR_LIFT = .12
+    MAX_PROFILE_WIDTH = .42
     # Минимальное наблюдаемое сгибание после восстановления видимости.
     ENTRY_RECOVERY_DROP = 10.0
     POSTURE_MIN_FILTERED = 3
@@ -61,6 +65,10 @@ class ReverseLunge(BaseExercise):
         self.angle_history = deque(maxlen=3)
         self._diagnostics = []
         self.base_feet = None
+        self.base_hip_y = None
+        self.base_floor_y = None
+        self.attempt_confirmed = False
+        self.attempt_frames = 0
         self.back_side = None
         self.facing = None
         self.direction_history = deque(maxlen=5)
@@ -87,6 +95,7 @@ class ReverseLunge(BaseExercise):
             self.step_has_gap = True
             self.step_recovery_angle = None
         self.current_errors = []
+        self.attempt_frames = 0
         self.raw_angle = None
         self.angle_history.clear()
         self.standing_frames = self.pending_frames = 0
@@ -197,6 +206,16 @@ class ReverseLunge(BaseExercise):
                 return None
             return (p.x * aspect_ratio, p.y)
 
+        # Reject a clearly frontal pose even if the old foot direction survives.
+        shoulders = [point(i) for i in (11, 12)]
+        hips = [point(i) for i in (23, 24)]
+        if all(v is not None for v in shoulders + hips):
+            torso = sum(math.dist(a,b) for a,b in zip(shoulders, hips))/2
+            if torso > .03 and max(abs(shoulders[0][0]-shoulders[1][0]),
+                                   abs(hips[0][0]-hips[1][0])) > self.MAX_PROFILE_WIDTH * torso:
+                self.tracking_lost()
+                self.status = 'Turn sideways to camera'
+                return None
         legs, directions = {}, []
         for side, indices in self.SIDES.items():
             hip, knee, ankle, shoulder, heel, toe = map(point, indices)
@@ -214,7 +233,7 @@ class ReverseLunge(BaseExercise):
                 continue
             lean = None if shoulder is None or math.dist(shoulder, hip) < .03 else math.degrees(
                 math.atan2(abs(shoulder[0]-hip[0]), hip[1]-shoulder[1]))
-            legs[side] = (angle, ankle, thigh+shin, lean)
+            legs[side] = (angle, ankle, thigh+shin, lean, hip, heel, toe)
         if len(legs) != 2:
             self.tracking_missing(workout_time, "Both legs must be visible", partial=bool(legs))
             return None
@@ -222,6 +241,8 @@ class ReverseLunge(BaseExercise):
         self.invalid_since = self.full_missing_since = None
         feet = {s: v[1][0] for s, v in legs.items()}
         scale = max(v[2] for v in legs.values())
+        hip_y = sum(v[4][1] for v in legs.values()) / 2
+        floor_y = max(v[1][1] for v in legs.values())
         dx = feet['left'] - feet['right']
         together = abs(dx) <= .20 * scale
         straight = all(v[0] >= self.FINISH_ANGLE for v in legs.values())
@@ -247,12 +268,16 @@ class ReverseLunge(BaseExercise):
             if self.standing_frames >= self.STANDING_FRAMES and direction is not None and together and straight:
                 self.stage = 'up'
                 self.base_feet = feet.copy()
+                self.base_hip_y = hip_y
+                self.base_floor_y = floor_y
                 self.status = 'Ready - step backward'
             return None
         if self.stage == 'up':
             self.status = 'Ready - step backward'
             if together and straight:
                 self.base_feet = feet.copy()
+                self.base_hip_y = hip_y
+                self.base_floor_y = floor_y
                 self.step_has_gap = False
                 self.step_recovery_angle = None
                 self.step_gap_during_bend = False
@@ -285,6 +310,8 @@ class ReverseLunge(BaseExercise):
                 return angle
             self.stage = 'going_down'
             self._confirmed(None)
+            self.attempt_confirmed = False
+            self.attempt_frames = 0
             self.rep_started = workout_time
             # Отдельно учитываем пропуски до старта и внутри самого повтора.
             self.rep_entry_gap = self.step_has_gap
@@ -298,6 +325,15 @@ class ReverseLunge(BaseExercise):
             self.raw_angle = legs[self.side][0]
             self.angle_history.append(self.raw_angle)
             angle = median(self.angle_history)
+        rear = legs[self.back_side]
+        rear_floor = max([rear[1][1]] + [v[1] for v in rear[5:7] if v is not None])
+        plausible = (self.base_hip_y is not None and self.base_floor_y is not None
+                     and angle <= self.ATTEMPT_ANGLE and self.raw_angle <= self.ATTEMPT_ANGLE
+                     and hip_y - self.base_hip_y >= self.MIN_HIP_DROP * scale
+                     and rear_floor >= self.base_floor_y - self.MAX_REAR_LIFT * scale)
+        self.attempt_frames = self.attempt_frames + 1 if plausible else 0
+        if self.attempt_frames >= self.CONFIRM_FRAMES:
+            self.attempt_confirmed = True
         self.min_angle = min(self.min_angle, angle)
         self.raw_min_angle = min(self.raw_min_angle, self.raw_angle)
         self._diagnostics.append((angle, legs[self.back_side][0], legs[self.side][3]))
@@ -305,7 +341,7 @@ class ReverseLunge(BaseExercise):
             self.stage = 'down'
         self.status = 'Depth OK - bring feet together' if self.stage == 'down' else 'Lowering - target 110 deg'
         if self._confirmed('up' if together and straight and angle >= self.FINISH_ANGLE else None):
-            if workout_time - self.rep_started >= self.MIN_MOVEMENT_TIME:
+            if self.attempt_confirmed and workout_time - self.rep_started >= self.MIN_MOVEMENT_TIME:
                 before = self.errors
                 self.counter += 1
                 self.side_counts[self.back_side] += 1
@@ -346,11 +382,15 @@ class ReverseLunge(BaseExercise):
                     self.status = 'Rep counted - correct technique'
                 else:
                     self.status = 'Rep counted - insufficient data'
+            if not self.attempt_confirmed:
+                self.status = 'Movement ignored - no confirmed reverse lunge'
             self.stage = 'up'
             self._confirmed(None)
             self.rep_started = None
             self._diagnostics = []
             self.base_feet = feet.copy()
+            self.base_hip_y = hip_y
+            self.base_floor_y = floor_y
             self.step_has_gap = False
             self.step_recovery_angle = None
             self.step_gap_during_bend = False
