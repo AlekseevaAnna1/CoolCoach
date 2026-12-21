@@ -49,6 +49,7 @@ class Plank(BaseExercise):
         self.floor_samples = []
         self.active = {code: False for code in self.LABELS}
         self.pending = {}
+        self._known_states = set()
         self.events = []
         # Секундный блок строится из накопленного времени удержания,
         # а не из общего времени тренировки. Паузы в него не входят.
@@ -136,6 +137,7 @@ class Plank(BaseExercise):
         self.floor_samples.clear()
         self.low_sag = self.relative_sag = False
         self.pending.clear()
+        self._known_states.clear()
         self.hip_offset = self.head_align = self.body_angle = None
         self.last_quality = None
         self.last_states = None
@@ -186,36 +188,41 @@ class Plank(BaseExercise):
         # Подтверждаем состояние, но ошибки записываем только за полные секунды.
         if violation is None:
             self.pending.pop(code, None)
+            self._known_states.discard(code)
             return None
         if violation == self.active[code]:
             self.pending.pop(code, None)
+            self._known_states.add(code)
             return violation
+        # При смене состояния сохраняем предыдущую подтвержденную оценку.
+        # После пропуска данных не переносим старую оценку без подтверждения.
         old = self.pending.get(code)
         if old is None or old[0] != violation:
             self.pending[code] = (violation, now, 1)
-            return None
+            return self.active[code] if code in self._known_states else None
         target, since, frames = old
         frames += 1
         self.pending[code] = (target, since, frames)
         if frames >= 3 and now - since >= self.CONFIRM_SEC - 1e-9:
             self.active[code] = target
             self.pending.pop(code, None)
+            self._known_states.add(code)
             return target
-        return None
+        return self.active[code] if code in self._known_states else None
 
     def _accumulate_second(self, start, dt, states, head_signal):
         """Один блок = одна полная секунда подтвержденного удержания.
 
-        Для каждого типа ошибки суммируем только интервалы, на обоих
-        концах которых нарушение подтверждено. Порог — 0.5 секунды.
+        Для каждого типа ошибки суммируем интервалы предыдущего подтвержденного
+        состояния, если текущая проверка тоже достоверна. Порог — 0.5 секунды.
         Если нет засчитанной ошибки, правильной считается секунда с
         >= 0.5 с полностью проверенной правильной техники; иначе N/A.
         Дробный остаток переносится между подходами без учета отдыха.
         """
         eps = 1e-9
         confirmed = [code for code in self.LABELS
-                     if self.last_states.get(code) is True and states.get(code) is True]
-        all_good = all(self.last_states.get(code) is False and states.get(code) is False
+                     if self.last_states.get(code) is True and states.get(code) is not None]
+        all_good = all(self.last_states.get(code) is False and states.get(code) is not None
                        for code in self.LABELS)
         while dt > eps:
             part = min(dt, 1.0 - self._second_elapsed)
@@ -257,7 +264,7 @@ class Plank(BaseExercise):
                 print(f"[Планка, секунда {self.counter}] {result} | "
                       f"Head min={head} | Head direction down={self._second_head_down_time:.2f} с "
                       f"| Head candidate={self._second_head_candidate_time:.2f} с "
-                      f"| Head visible={self._second_head_visible_time:.2f} с | нарушения: {times}")
+                      f"| Head visible={self._second_head_visible_time:.2f} с | Good={self._second_good_time:.2f} с | нарушения: {times}")
                 self._second_elapsed = 0.0
                 self._second_errors.clear()
                 self._second_good_time = 0.0
@@ -327,14 +334,15 @@ class Plank(BaseExercise):
         quality = "bad" if any(v is True for v in states.values()) else (
             "good" if all(v is False for v in states.values()) else "unassessed")
         # Интервал учитывается только между двумя подтвержденными кадрами позы.
-        # На границах качества используем N/A, не приписываем весь интервал ошибке.
+        # Интервал относится к предыдущему подтвержденному состоянию,
+        # если текущий кадр также содержит достоверную оценку этой проверки.
         if self.stage == "holding" and self.last_time is not None and self.last_quality is not None:
             dt = workout_time - self.last_time
             if 0 <= dt <= self.MAX_GAP:
                 if self.last_states is not None:
-                    same_error = any(self.last_states.get(c) is True and states.get(c) is True
+                    same_error = any(self.last_states.get(c) is True and states.get(c) is not None
                                      for c in self.LABELS)
-                    both_good = all(self.last_states.get(c) is False and states.get(c) is False
+                    both_good = all(self.last_states.get(c) is False and states.get(c) is not None
                                     for c in self.LABELS)
                     bucket = "bad" if same_error else "good" if both_good else "unassessed"
                 else:

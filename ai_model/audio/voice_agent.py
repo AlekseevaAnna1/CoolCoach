@@ -21,7 +21,7 @@ from agents import llm_agent
 # pygame.mixer.music is process-global, not per _Player.
 _audio_gate = threading.Lock()
 _audio_finished_at = float('-inf')
-VERSION = 'coach-voice-v23-integration'
+VERSION = 'coach-voice-v23-revlunge-fix'
 _LIVE_RESERVE = 5.0  # bounded priority for a relevant in-flight correction
 _LOSS_NOTICE_DELAY = 4.0
 _LOSS_NEUTRAL_TEXT = 'Проверь, что всё тело видно.'
@@ -346,6 +346,7 @@ class VoiceCoach:
         self.balance_spoken=0
         self.balance_last_request=-100.0
         self.superman_order_at=-100.0
+        self.reverse_order_at=-100.0
         self.last_praise=0.0
         self.had_error=False
         self.pending_correction=False
@@ -444,13 +445,13 @@ class VoiceCoach:
                 self.missing_notice=True
             return False
         with self.lock:
-            gap = _REP_WARNING_GAP if (group=='errors' and self.last_result.get('result_type')!='duration' or group=='common' and key=='superman_switch') else 5
+            gap = _REP_WARNING_GAP if (group=='errors' and self.last_result.get('result_type')!='duration' or group=='common' and key in ('superman_switch','switch')) else 5
             if self.closed.is_set() or now-self.last_spoken<gap: return False
-            if self._movement_active() and (group=='errors' or group=='common' and key in ('correction','praise','start','initial','superman_switch')): return False
+            if self._movement_active() and (group=='errors' or group=='common' and key in ('correction','praise','start','initial','superman_switch','switch')): return False
             if self._legraise_unready() and (group=='errors' or group=='common' and key in ('correction','praise')): return False
             # Do not start a recorded clip in the race between observe() and
             # the LLM worker publishing its completed audio.
-            if self.ready_dynamic is not None and self.detected and not (group=='common' and key=='superman_switch'):
+            if self.ready_dynamic is not None and self.detected and not (group=='common' and key in ('superman_switch','switch')):
                 _,_,payload,snapshot,target,deadline,_=self.ready_dynamic
                 if (time.monotonic()<=deadline and not self._obsolete(snapshot,payload,target)
                         and (payload['focus']!=_HOLD_PRAISE or self.last_quality_clean)):
@@ -507,7 +508,7 @@ class VoiceCoach:
                                     if now-t<=_REP_WARNING_EXPIRY}
         with self.lock:
             self.latest_codes = set(observed_codes) if (good+bad+unknown>0 or observed_codes) else self.latest_codes
-            if self.exercise_id in (3,8,12) and (not detected or result.get('stage') in ('waiting','calibrating')):
+            if self.exercise_id in (3,12) and (not detected or result.get('stage') in ('waiting','calibrating')):
                 self._reset_balance()
                 side_progress=False
             else:
@@ -515,6 +516,8 @@ class VoiceCoach:
             if self.exercise_id in (3,8,12) and side_progress:
                 self.longest_same_side_run=max(self.longest_same_side_run,self.balance_run)
                 if self.balance_run==3: self.order_epoch+=1
+            if self.exercise_id==8 and side_progress:
+                self.reverse_order_at=now
             if self.exercise_id==12 and side_progress:
                 self.superman_order_at=now
                 if self.balance_run==_BALANCE_REP_RUN:
@@ -599,6 +602,7 @@ class VoiceCoach:
         # _play_ready still checks relevance and the exclusive audio gate.
         if detected:
             self._play_ready(now)
+            self._reverse_order_warning(now)
             self._superman_order_warning(now)
         # Repetition warnings can be played on following frames if the player
         # was busy at the exact moment the rep ended. Choose unheard/new errors first.
@@ -775,9 +779,23 @@ class VoiceCoach:
             return True
         return False
 
+    def _reverse_order_warning(self,now):
+        # Dedicated recorded reminder; no network dependency. Preserve the
+        # completed-rep sequence across tracking gaps, but only speak when ready.
+        if self.exercise_id != 8 or not self.detected or self.balance_run < _BALANCE_REP_RUN:
+            return False
+        if now-self.reverse_order_at > 20 or self.last_result.get('stage') != 'up':
+            return False
+        if self.balance_spoken and self.balance_run < self.balance_spoken+_BALANCE_REP_RUN:
+            return False
+        if self._clip('common','switch',now):
+            self.balance_spoken=self.balance_run
+            return True
+        return False
+
     def _balance_target(self,now):
         # Superman uses a dedicated low-latency clip; lunge/hold LLM unchanged.
-        if self.exercise_id==12: return None
+        if self.exercise_id in (8,12): return None
         with self.lock:
             if not self.detected or now-self.balance_last_request<_BALANCE_COOLDOWN: return None
             state=self._balance_state()
