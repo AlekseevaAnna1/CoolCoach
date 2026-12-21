@@ -1,26 +1,41 @@
 import { useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { loginUser } from '../api/auth';
+import AuthLayout, {
+  fieldFilled,
+  LOAD_MS,
+  loadRatio,
+  useAuthFont,
+  wait,
+} from '../components/auth/AuthLayout';
 import { navigate, routes } from '../navigation/routes';
 
+const STEPS = 2;
+
 export default function LoginScreen() {
+  const font = useAuthFont();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [finishing, setFinishing] = useState(false);
   const submitting = useRef(false);
+  const filled = Number(fieldFilled(email)) + Number(fieldFilled(password));
 
   async function submit() {
     if (submitting.current) {
       return;
     }
     submitting.current = true;
+    setFinishing(true);
+    setError('');
     try {
+      await wait(LOAD_MS);
       const result = await loginUser({ email, password });
       if (!result.ok) {
         setError(result.error);
+        setFinishing(false);
         return;
       }
-      setError('');
       navigate(routes.home);
     } finally {
       submitting.current = false;
@@ -28,14 +43,9 @@ export default function LoginScreen() {
   }
 
   return (
-    <ScrollView contentContainerStyle={styles.content}>
-      <Text>CoolCoach</Text>
-      <Text>ТВОЙ УМНЫЙ ТРЕНЕР</Text>
-      <Text>С возвращением</Text>
-      <Text>Камера подскажет технику, а мы сохраним твой прогресс.</Text>
-
+    <AuthLayout progress={loadRatio(filled, STEPS, finishing)} font={font}>
       <View style={styles.field}>
-        <Text>Email</Text>
+        <Text style={[styles.label, font]}>email</Text>
         <TextInput
           accessibilityLabel="Email"
           testID="login_email"
@@ -45,13 +55,21 @@ export default function LoginScreen() {
           autoCorrect={false}
           keyboardType="email-address"
           maxLength={100}
-          placeholder="you@example.com"
-          style={styles.input}
+          style={[styles.input, font]}
         />
       </View>
 
       <View style={styles.field}>
-        <Text>Пароль</Text>
+        <View style={styles.passwordRow}>
+          <Text style={[styles.label, font]}>пароль</Text>
+          <Pressable
+            accessibilityRole="button"
+            testID="login_forgot"
+            onPress={() => navigate(routes.passwordReset)}
+          >
+            <Text style={[styles.forgot, font]}>забыли пароль?</Text>
+          </Pressable>
+        </View>
         <TextInput
           accessibilityLabel="Пароль"
           testID="login_password"
@@ -59,33 +77,26 @@ export default function LoginScreen() {
           onChangeText={setPassword}
           secureTextEntry
           maxLength={72}
-          placeholder="Минимум 8 символов"
-          style={styles.input}
+          style={[styles.input, font]}
         />
       </View>
 
-      {/* TODO: route PasswordReset.
-          Экран не смонтирован. Позже сюда встанут
-          POST /auth/password-reset { email } и
-          POST /auth/password-reset/confirm { token, new_password }. */}
-      <Pressable
-        accessibilityRole="button"
-        testID="login_forgot"
-        onPress={() => navigate(routes.passwordReset)}
-        style={styles.forgot}
-      >
-        <Text>Забыли пароль?</Text>
-      </Pressable>
-
-      {error ? <Text testID="login_error">{error}</Text> : null}
+      {error ? <Text testID="login_error" style={[styles.error, font]}>{error}</Text> : null}
 
       <Pressable
         accessibilityRole="button"
         testID="login_submit"
         onPress={submit}
-        style={styles.button}
+        style={({ pressed, hovered }) => [
+          styles.button,
+          (pressed || hovered) && styles.buttonHot,
+        ]}
       >
-        <Text>Войти</Text>
+        {({ pressed, hovered }) => (
+          <Text style={[styles.buttonText, font, (pressed || hovered) && styles.buttonTextHot]}>
+            ВОЙТИ
+          </Text>
+        )}
       </Pressable>
 
       <Pressable
@@ -94,38 +105,68 @@ export default function LoginScreen() {
         onPress={() => navigate(routes.register)}
         style={styles.link}
       >
-        <Text>Создать новый аккаунт</Text>
+        <Text style={[styles.linkText, font]}>[создать аккаунт]</Text>
       </Pressable>
-    </ScrollView>
+    </AuthLayout>
   );
 }
 
 const styles = StyleSheet.create({
-  content: {
-    padding: 16,
-    gap: 12,
-  },
   field: {
-    padding: 12,
-    gap: 8,
-    borderWidth: 1,
+    gap: 2,
+  },
+  label: {
+    color: '#61FF49',
+    fontSize: 18,
+    lineHeight: 20,
   },
   input: {
-    paddingVertical: 8,
-    paddingHorizontal: 12,
+    height: 42,
+    backgroundColor: '#1f9a22',
+    color: '#efffe8',
+    fontSize: 18,
+    paddingHorizontal: 10,
+  },
+  passwordRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
   },
   forgot: {
-    alignSelf: 'flex-end',
-    paddingVertical: 8,
-    paddingHorizontal: 12,
+    color: '#61FF49',
+    fontSize: 16,
+  },
+  error: {
+    color: '#ff5a4a',
+    fontSize: 16,
   },
   button: {
+    alignSelf: 'center',
+    marginTop: 18,
+    minWidth: 210,
+    borderWidth: 3,
+    borderColor: '#7CFF6B',
+    backgroundColor: '#0c5c12',
+    paddingVertical: 14,
+    paddingHorizontal: 28,
     alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
+  },
+  buttonHot: {
+    backgroundColor: '#8dff7a',
+  },
+  buttonText: {
+    color: '#7CFF6B',
+    fontSize: 28,
+  },
+  buttonTextHot: {
+    color: '#062006',
   },
   link: {
     alignItems: 'center',
-    paddingVertical: 8,
+    marginTop: 8,
+  },
+  linkText: {
+    color: '#7CFF6B',
+    fontSize: 16,
   },
 });

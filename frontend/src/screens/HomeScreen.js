@@ -23,6 +23,21 @@ const headerArt = require('../../assets/home/header.png');
 const wordmark = require('../../assets/home/wordmark.png');
 const glasses = require('../../assets/home/glasses.png');
 const exerciseImage = require('../../assets/home/exercise-placeholder.png');
+const exerciseImages = {
+  1: require('../../assets/home/exercises/squat.png'),
+  2: require('../../assets/home/exercises/pushup.png'),
+  3: require('../../assets/home/exercises/lunge.png'),
+  4: require('../../assets/home/exercises/bridge.png'),
+  5: require('../../assets/home/exercises/crunch.png'),
+  6: require('../../assets/home/exercises/plank.png'),
+  7: require('../../assets/home/exercises/side-plank.png'),
+  8: require('../../assets/home/exercises/lunge.png'),
+  9: require('../../assets/home/exercises/calf-raise.png'),
+  10: require('../../assets/home/exercises/lateral-raise.png'),
+  11: require('../../assets/home/exercises/leg-raise.png'),
+  12: require('../../assets/home/exercises/superman.png'),
+  13: require('../../assets/home/exercises/curl.png'),
+};
 
 const SHADOW = 6;
 
@@ -193,7 +208,11 @@ export default function HomeScreen() {
                 const hot = pressed || hoveredExercise === exercise.exercise_id;
                 return (
                   <>
-                    <Image source={exerciseImage} resizeMode="cover" style={styles.exerciseImage} />
+                    <Image
+                      source={exerciseImages[exercise.exercise_id] ?? exerciseImage}
+                      resizeMode="cover"
+                      style={styles.exerciseImage}
+                    />
                     <View style={styles.cardBody}>
                       {exercise.target_muscle_group ? (
                         <View style={[styles.badge, hot ? styles.badgeHot : styles.badgeIdle]}>

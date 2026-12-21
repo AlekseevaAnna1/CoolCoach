@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
+import { useFonts } from 'expo-font';
+import { StatusBar } from 'expo-status-bar';
 import {
+  ImageBackground,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -8,11 +11,16 @@ import {
   View,
 } from 'react-native';
 import { ApiError } from '../api/client';
-import { loadStats, loadWorkoutsOnDate, loadWorkoutsOnDates } from '../api/history';
+import { loadStats, loadWorkoutsOnDate } from '../api/history';
 import BottomBar, { TAB_BAR_HEIGHT_RATIO } from '../components/BottomBar';
-import { getErrorLabel } from '../constants/errorLabels';
+// import { getErrorLabel } from '../constants/errorLabels';
 
-const WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+const background = require('../../assets/home/background.png');
+// const growthArt = require('../../assets/history/growth.png');
+const LIME = '#8BEA87';
+const INK = '#012D04';
+
+const WEEKDAYS = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
 const MONTHS = [
   'Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
   'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь',
@@ -21,8 +29,6 @@ const MONTHS_OF = [
   'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
   'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря',
 ];
-const MONTH_ERROR_LABEL = 'ошибки за последний месяц';
-
 function pad(value) {
   return String(value).padStart(2, '0');
 }
@@ -39,13 +45,6 @@ function parseKey(key) {
 function latestKey(calendar) {
   const keys = Object.keys(calendar).sort();
   return keys.length ? keys[keys.length - 1] : null;
-}
-
-function monthCount(calendar, year, monthIndex) {
-  const prefix = `${year}-${pad(monthIndex + 1)}-`;
-  return Object.entries(calendar).reduce((sum, [key, count]) => {
-    return key.startsWith(prefix) ? sum + count : sum;
-  }, 0);
 }
 
 function monthCells(year, monthIndex) {
@@ -71,15 +70,9 @@ function formatDayLabel(key) {
   return `${day} ${MONTHS_OF[monthIndex]}`;
 }
 
-function formatDuration(seconds) {
-  const safe = Math.max(0, Number(seconds) || 0);
-  const hours = Math.floor(safe / 3600);
-  const minutes = Math.floor((safe % 3600) / 60);
-  const rest = safe % 60;
-  if (hours > 0) {
-    return `${hours}:${pad(minutes)}:${pad(rest)}`;
-  }
-  return `${pad(minutes)}:${pad(rest)}`;
+function formatClock(startedAt) {
+  const match = String(startedAt).match(/(\d{2}):(\d{2})/);
+  return match ? `${match[1]}:${match[2]}` : '';
 }
 
 function errorPercent(workout) {
@@ -103,16 +96,20 @@ function messageFrom(error) {
 export default function HistoryScreen() {
   const { width } = useWindowDimensions();
   const tabBarHeight = Math.round(width * TAB_BAR_HEIGHT_RATIO);
+  const [fontsLoaded] = useFonts({
+    OCRBecker: require('../../assets/fonts/OCRBecker.otf'),
+    MonoliskBold: require('../../assets/fonts/Monolisk-Bold.ttf'),
+  });
+  const ocr = fontsLoaded ? styles.ocr : null;
+  const monthFont = fontsLoaded ? styles.monthFont : null;
   const today = new Date();
   const [calendar, setCalendar] = useState({});
   const [streak, setStreak] = useState(0);
   const [errorRate, setErrorRate] = useState(null);
   const [topErrorType, setTopErrorType] = useState(null);
-  const [topErrorShare, setTopErrorShare] = useState(null);
   const [year, setYear] = useState(today.getFullYear());
   const [monthIndex, setMonthIndex] = useState(today.getMonth());
   const [selectedDate, setSelectedDate] = useState(null);
-  const [showAll, setShowAll] = useState(false);
   const [workouts, setWorkouts] = useState([]);
   const [status, setStatus] = useState('Загрузка…');
   const requestId = useRef(0);
@@ -132,7 +129,6 @@ export default function HistoryScreen() {
         setStreak(stats.streak_days ?? 0);
         setErrorRate(stats.error_rate_percent);
         setTopErrorType(stats.top_error_type);
-        setTopErrorShare(stats.top_error_share_percent);
         if (lastDay) {
           const parsed = parseKey(lastDay);
           setYear(parsed.year);
@@ -170,7 +166,6 @@ export default function HistoryScreen() {
     const key = dateKey(year, monthIndex, day);
     const id = requestId.current + 1;
     requestId.current = id;
-    setShowAll(false);
     setSelectedDate(key);
     if (!calendar[key]) {
       setWorkouts([]);
@@ -194,158 +189,197 @@ export default function HistoryScreen() {
     }
   }
 
-  async function openAll() {
-    const dates = Object.keys(calendar).sort();
-    const id = requestId.current + 1;
-    requestId.current = id;
-    setShowAll(true);
-    if (dates.length === 0) {
-      setWorkouts([]);
-      setStatus('');
-      return;
-    }
-    setStatus('Загрузка…');
-    try {
-      const list = await loadWorkoutsOnDates(dates);
-      if (id !== requestId.current) {
-        return;
-      }
-      setWorkouts(sortWorkouts(list));
-      setStatus('');
-    } catch (error) {
-      if (id !== requestId.current) {
-        return;
-      }
-      setWorkouts([]);
-      setStatus(messageFrom(error));
-    }
-  }
-
   const cells = monthCells(year, monthIndex);
-  const workoutsInMonth = monthCount(calendar, year, monthIndex);
+  // const zoneLabel = topErrorType ? getErrorLabel(topErrorType) : 'нет данных';
 
   return (
-    <View style={styles.screen}>
-      <ScrollView contentContainerStyle={[styles.content, { paddingBottom: tabBarHeight }]}>
-        <View style={styles.monthRow}>
-          <Pressable accessibilityRole="button" accessibilityLabel="Предыдущий месяц" onPress={() => openMonth(-1)}>
-            <Text style={styles.arrow}>←</Text>
-          </Pressable>
-          <Text style={styles.monthTitle}>{`${MONTHS[monthIndex]} ${year}`}</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="Следующий месяц" onPress={() => openMonth(1)}>
-            <Text style={styles.arrow}>→</Text>
-          </Pressable>
-          <Text style={styles.monthCount}>{`${workoutsInMonth} тренировок`}</Text>
-        </View>
+    <ImageBackground source={background} resizeMode="cover" style={styles.screen}>
+      <StatusBar style="light" />
+      <ScrollView contentContainerStyle={[styles.content, { paddingBottom: tabBarHeight + 16 }]}>
+        <Text style={[styles.monthTitle, monthFont]}>
+          {`${MONTHS[monthIndex].toLowerCase()} ${year}`}
+        </Text>
 
-        <View style={styles.weekRow}>
-          {WEEKDAYS.map((label) => (
-            <Text key={label} style={styles.weekday}>{label}</Text>
-          ))}
-        </View>
-        <View style={styles.grid}>
-          {cells.map((day, index) => {
-            if (!day) {
-              return <View key={`empty-${index}`} style={styles.day} />;
-            }
-            const key = dateKey(year, monthIndex, day);
-            const trained = Boolean(calendar[key]);
-            const selected = key === selectedDate && !showAll;
-            return (
-              <Pressable
-                key={key}
-                accessibilityRole="button"
-                onPress={() => openDay(day)}
-                style={[styles.day, trained && styles.dayTrained, selected && styles.daySelected]}
-              >
-                <Text style={styles.dayText}>{day}</Text>
-              </Pressable>
-            );
-          })}
+        <View style={styles.calendarRow}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Предыдущий месяц"
+            onPress={() => openMonth(-1)}
+            style={styles.arrowHit}
+          >
+            <Text style={[styles.arrow, ocr]}>{'<'}</Text>
+          </Pressable>
+          <View style={styles.calendarShadow}>
+            <View style={styles.calendarShadowBlock} />
+            <View style={styles.calendar}>
+              <View style={styles.weekRow}>
+                {WEEKDAYS.map((label) => (
+                  <Text key={label} style={[styles.weekday, ocr]}>{label}</Text>
+                ))}
+              </View>
+              <View style={styles.grid}>
+                {cells.map((day, index) => {
+                  if (!day) {
+                    return <View key={`empty-${index}`} style={styles.day} />;
+                  }
+                  const key = dateKey(year, monthIndex, day);
+                  const trained = Number(calendar[key]) > 0;
+                  return (
+                    <Pressable
+                      key={key}
+                      accessibilityRole="button"
+                      onPress={() => openDay(day)}
+                      style={styles.day}
+                    >
+                      <View style={styles.dayShadowHost}>
+                        {trained ? <View style={styles.dayShadowBlock} /> : null}
+                        <View style={[styles.dayMark, trained && styles.daySelected]}>
+                          <Text style={[styles.dayText, ocr, trained && styles.dayTextSelected]}>{day}</Text>
+                        </View>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Следующий месяц"
+            onPress={() => openMonth(1)}
+            style={styles.arrowHit}
+          >
+            <Text style={[styles.arrow, ocr]}>{'>'}</Text>
+          </Pressable>
         </View>
 
         <View style={styles.summaryRow}>
-          <View style={[styles.summaryCard, styles.summaryHalf]}>
-            <Text style={styles.summaryLabel}>Серия</Text>
-            <Text style={styles.summaryValue}>{streak}</Text>
-            <Text style={styles.summaryNote}>дней подряд</Text>
+          <View style={styles.discipline}>
+            <Text style={[styles.cardLabel, ocr]}>дисциплина</Text>
+            <Text style={[styles.streak, ocr]}>{streak}</Text>
+            <Text style={[styles.cardLabel, ocr]}>дней подряд</Text>
           </View>
-          <View style={[styles.summaryCard, styles.summaryHalf]}>
-            <Text style={styles.summaryLabel}>Ошибки</Text>
-            <Text style={styles.summaryValue}>{errorRate == null ? '—' : `${errorRate}%`}</Text>
-            <Text style={styles.summaryNote}>{MONTH_ERROR_LABEL}</Text>
+          <View style={styles.errorsCard}>
+            <Text style={[styles.errorsTitle, ocr]}>ошибки</Text>
+            <Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              style={[styles.errorsValue, ocr]}
+            >
+              {errorRate == null ? '—' : `${errorRate}%`}
+            </Text>
           </View>
         </View>
 
-        <View style={styles.summaryCard}>
-          <Text style={styles.summaryLabel}>Топ-1 зона роста</Text>
-          <Text style={styles.summaryValue}>{getErrorLabel(topErrorType)}</Text>
-          {topErrorShare == null ? null : (
-            <Text style={styles.summaryValue}>{`${topErrorShare}%`}</Text>
-          )}
-          <Text style={styles.summaryNote}>{MONTH_ERROR_LABEL}</Text>
+        {/*
+        <View style={styles.growth}>
+          <Image source={growthArt} resizeMode="stretch" style={styles.growthArt} />
+          <Text style={[styles.growthBody, ocr]}>{zoneLabel}</Text>
         </View>
+        */}
 
-        <View style={styles.listHeader}>
-          <Text style={styles.listTitle}>Последние</Text>
-          <Pressable accessibilityRole="button" onPress={openAll}>
-            <Text style={styles.allLink}>Все записи</Text>
-          </Pressable>
-        </View>
-        {showAll ? <Text style={styles.dayCaption}>Все дни с тренировками</Text> : null}
-        {!showAll && selectedDate ? (
-          <Text style={styles.dayCaption}>{formatDayLabel(selectedDate)}</Text>
-        ) : null}
-        {status ? <Text style={styles.status}>{status}</Text> : null}
+        <Text style={[styles.listTitle, monthFont]}>упражнения</Text>
+        {status ? <Text style={[styles.status, ocr]}>{status}</Text> : null}
         {workouts.map((workout) => {
           const percent = errorPercent(workout);
+          const dayKey = String(workout.started_at).slice(0, 10);
           return (
             <View key={workout.session_id} style={styles.workout}>
-              <Text style={styles.workoutName}>{workout.exercise_name}</Text>
-              <Text style={styles.workoutMeta}>
-                {`${formatDayLabel(String(workout.started_at).slice(0, 10))} · ${workout.total_reps} повторов · ${formatDuration(workout.duration_sec)}`}
-              </Text>
-              {percent == null ? null : (
-                <Text style={styles.workoutMeta}>{`${percent}% ошибок`}</Text>
-              )}
+              <Text style={[styles.workoutName, ocr]}>{String(workout.exercise_name).toUpperCase()}</Text>
+              <View style={styles.workoutFoot}>
+                <View style={styles.chips}>
+                  <View style={styles.chipShadow}>
+                    <View style={styles.chipShadowBlock} />
+                    <Text style={[styles.chip, ocr]}>{formatDayLabel(dayKey)}</Text>
+                  </View>
+                  <View style={styles.chipShadow}>
+                    <View style={styles.chipShadowBlock} />
+                    <Text style={[styles.chip, ocr]}>{formatClock(workout.started_at)}</Text>
+                  </View>
+                  <View style={styles.chipShadow}>
+                    <View style={styles.chipShadowBlock} />
+                    <Text style={[styles.chip, ocr]}>{`${workout.total_reps} повтора`}</Text>
+                  </View>
+                </View>
+                {percent == null ? null : (
+                  <View style={styles.errorBlock}>
+                    <Text style={[styles.errorPercent, ocr]}>{`${percent}%`}</Text>
+                    <Text style={[styles.errorCaption, ocr]}>ошибок</Text>
+                  </View>
+                )}
+              </View>
             </View>
           );
         })}
       </ScrollView>
       <BottomBar />
-    </View>
+    </ImageBackground>
   );
 }
 
 const styles = StyleSheet.create({
   screen: {
     flex: 1,
-    backgroundColor: '#ffffff',
+    backgroundColor: '#021601',
+  },
+  ocr: {
+    fontFamily: 'OCRBecker',
+  },
+  monthFont: {
+    fontFamily: 'MonoliskBold',
   },
   content: {
-    padding: 16,
-    gap: 12,
-  },
-  monthRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
-  arrow: {
-    fontSize: 22,
-    paddingHorizontal: 8,
+    paddingHorizontal: 16,
+    paddingTop: 28,
+    gap: 14,
   },
   monthTitle: {
-    fontSize: 18,
+    color: LIME,
+    fontSize: 34,
+    lineHeight: 40,
+    textAlign: 'center',
   },
-  monthCount: {
-    marginLeft: 'auto',
+  calendarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  arrowHit: {
+    padding: 4,
+  },
+  arrow: {
+    color: LIME,
+    fontSize: 28,
+  },
+  calendarShadow: {
+    flex: 1,
+    marginRight: 6,
+    marginBottom: 6,
+  },
+  calendarShadowBlock: {
+    position: 'absolute',
+    left: 6,
+    top: 6,
+    right: -6,
+    bottom: -6,
+    backgroundColor: '#000000',
+  },
+  calendar: {
+    zIndex: 1,
+    backgroundColor: '#053D07',
+    borderWidth: 1,
+    borderColor: LIME,
+    paddingVertical: 10,
+    paddingHorizontal: 6,
   },
   weekRow: {
     flexDirection: 'row',
+    marginBottom: 6,
   },
   weekday: {
     width: '14.28%',
+    color: LIME,
+    fontSize: 13,
     textAlign: 'center',
   },
   grid: {
@@ -354,69 +388,163 @@ const styles = StyleSheet.create({
   },
   day: {
     width: '14.28%',
-    height: 40,
+    height: 36,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  dayTrained: {
-    backgroundColor: '#d9d9d9',
+  dayShadowHost: {
+    width: 26,
+    height: 26,
+  },
+  dayShadowBlock: {
+    position: 'absolute',
+    left: 3,
+    top: 3,
+    width: 26,
+    height: 26,
+    backgroundColor: '#000000',
+  },
+  dayMark: {
+    zIndex: 1,
+    width: 26,
+    height: 26,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   daySelected: {
-    borderWidth: 2,
-    borderColor: '#000000',
+    backgroundColor: LIME,
   },
   dayText: {
+    color: LIME,
     fontSize: 16,
+  },
+  dayTextSelected: {
+    color: INK,
   },
   summaryRow: {
     flexDirection: 'row',
-    gap: 12,
+    gap: 10,
   },
-  summaryCard: {
-    borderWidth: 1,
-    borderColor: '#000000',
-    padding: 12,
-    gap: 4,
-  },
-  summaryHalf: {
+  discipline: {
     flex: 1,
-  },
-  summaryLabel: {
-    fontSize: 12,
-  },
-  summaryValue: {
-    fontSize: 22,
-  },
-  summaryNote: {
-    fontSize: 12,
-  },
-  listHeader: {
-    flexDirection: 'row',
+    backgroundColor: LIME,
+    minHeight: 132,
     alignItems: 'center',
-    justifyContent: 'space-between',
+    justifyContent: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 8,
+    gap: 6,
+  },
+  cardLabel: {
+    color: '#000000',
+    fontSize: 16,
+    textAlign: 'center',
+  },
+  streak: {
+    color: '#000000',
+    fontSize: 42,
+    lineHeight: 46,
+  },
+  errorsCard: {
+    flex: 1,
+    backgroundColor: '#010B00',
+    minHeight: 132,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 12,
+    gap: 8,
+  },
+  errorsTitle: {
+    color: LIME,
+    fontSize: 22,
+    textAlign: 'center',
+  },
+  errorsValue: {
+    color: LIME,
+    fontSize: 28,
+    lineHeight: 32,
+    textAlign: 'center',
+  },
+  growth: {
+    justifyContent: 'flex-end',
+  },
+  growthArt: {
+    width: '100%',
+    aspectRatio: 927 / 380,
+  },
+  growthBody: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: 18,
+    color: LIME,
+    fontSize: 20,
+    textAlign: 'center',
   },
   listTitle: {
-    fontSize: 20,
-  },
-  allLink: {
-    fontSize: 16,
-  },
-  dayCaption: {
-    fontSize: 14,
+    color: LIME,
+    fontSize: 32,
+    lineHeight: 38,
+    textAlign: 'center',
+    textDecorationLine: 'underline',
   },
   status: {
-    fontSize: 14,
+    color: LIME,
+    fontSize: 16,
+    textAlign: 'center',
   },
   workout: {
-    borderWidth: 1,
-    borderColor: '#000000',
-    padding: 12,
-    gap: 4,
+    backgroundColor: '#0C4D0F',
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 12,
   },
   workoutName: {
-    fontSize: 18,
+    color: LIME,
+    fontSize: 22,
   },
-  workoutMeta: {
-    fontSize: 14,
+  workoutFoot: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  chips: {
+    flex: 1,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  chipShadow: {
+    marginRight: 3,
+    marginBottom: 3,
+  },
+  chipShadowBlock: {
+    position: 'absolute',
+    left: 3,
+    top: 3,
+    right: -3,
+    bottom: -3,
+    backgroundColor: '#000000',
+  },
+  chip: {
+    zIndex: 1,
+    color: LIME,
+    backgroundColor: '#0A3605',
+    fontSize: 13,
+    paddingHorizontal: 6,
+    paddingVertical: 3,
+  },
+  errorBlock: {
+    alignItems: 'center',
+  },
+  errorPercent: {
+    color: '#ED7964',
+    fontSize: 22,
+  },
+  errorCaption: {
+    color: '#ED7964',
+    fontSize: 12,
   },
 });

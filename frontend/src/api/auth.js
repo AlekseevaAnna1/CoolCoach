@@ -2,9 +2,7 @@
 // POST /auth/login → 200 Token { access_token, token_type: 'bearer' }.
 // GET /auth/me → UserRead. Нужен заголовок Authorization: Bearer.
 //
-// Сброс пароля сознательно не вызывается. Кнопка «Забыли пароль?» только
-// открывает место для него: navigate(routes.passwordReset). Когда экран
-// появится, сюда лягут два запроса из спецификации:
+// Сброс пароля:
 // 1. POST /auth/password-reset — тело { email }, ответ 202.
 // 2. POST /auth/password-reset/confirm — тело { token, new_password }, ответ 204.
 // Авторизация на этих двух запросах не нужна. Новый пароль передаётся только
@@ -101,6 +99,84 @@ export async function registerUser({ email, password, name }) {
       ok: false,
       error: authErrorMessage(requestError, 'Не удалось создать аккаунт'),
     };
+  }
+}
+
+function validateResetToken(token) {
+  const value = token.trim();
+  if (!value) {
+    return 'Укажите токен из письма';
+  }
+  if (value.length > 255) {
+    return 'Токен длиннее 255 символов';
+  }
+  return null;
+}
+
+function resetRequestError(error) {
+  if (!error || error.status === 0) {
+    return 'Сервер недоступен';
+  }
+  if (error.status === 404) {
+    return 'Пользователь с таким email не найден';
+  }
+  if (error.status === 503) {
+    return 'Отправка писем на сервере не настроена';
+  }
+  if (error.status === 502) {
+    return 'Не удалось отправить письмо';
+  }
+  return error.message || 'Не удалось запросить сброс пароля';
+}
+
+function resetConfirmError(error) {
+  if (!error || error.status === 0) {
+    return 'Сервер недоступен';
+  }
+  if (error.status === 400) {
+    return 'Неверный или просроченный токен';
+  }
+  return error.message || 'Не удалось сменить пароль';
+}
+
+export async function requestPasswordReset(email) {
+  const emailError = validateEmail(email ?? '');
+  if (emailError) {
+    return { ok: false, error: emailError };
+  }
+
+  try {
+    await request('/auth/password-reset', {
+      method: 'POST',
+      body: { email: email.trim() },
+    });
+    return { ok: true };
+  } catch (requestError) {
+    return { ok: false, error: resetRequestError(requestError) };
+  }
+}
+
+export async function confirmPasswordReset({ token, password, repeat }) {
+  const tokenError = validateResetToken(token ?? '');
+  const passwordError = validatePassword(password ?? '');
+  if (tokenError || passwordError) {
+    return { ok: false, error: tokenError || passwordError };
+  }
+  if (password !== repeat) {
+    return { ok: false, error: 'Пароли не совпадают' };
+  }
+
+  try {
+    await request('/auth/password-reset/confirm', {
+      method: 'POST',
+      body: {
+        token: token.trim(),
+        new_password: password,
+      },
+    });
+    return { ok: true };
+  } catch (requestError) {
+    return { ok: false, error: resetConfirmError(requestError) };
   }
 }
 

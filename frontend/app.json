@@ -10,6 +10,12 @@
       "supportsTablet": true
     },
     "android": {
+      "package": "com.algnaa.coolcoach",
+      "usesCleartextTraffic": true,
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -19,6 +25,17 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "23509601-d15c-4be2-9492-f565d343ae46"
+      }
+    },
+    "plugins": [
+      "expo-video",
+      "expo-status-bar",
+      ["expo-mediapipe-pose", "Разрешите камеру, чтобы оценивать упражнение."],
+      "./plugins/withCleartext"
+    ]
   }
 }

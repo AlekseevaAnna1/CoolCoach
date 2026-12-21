@@ -1,253 +1,637 @@
-
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
   Pressable,
   StyleSheet,
   Alert,
+  ActivityIndicator,
+  ImageBackground,
 } from 'react-native';
+import { useFonts } from 'expo-font';
+import { StatusBar } from 'expo-status-bar';
 
-import {
-  CameraView,
-  useCameraPermissions,
-} from 'expo-camera';
+import { useCameraPermissions } from 'expo-camera';
+import { LANDMARK_NAMES, PoseCameraView, usePoseCamera } from 'expo-mediapipe-pose';
 
 import { navigate, routes } from '../navigation/routes';
-import { connectLiveWorkout } from '../api/liveWorkout';
-import { getErrorLabel } from '../constants/errorLabels';
+import { connectLiveWorkout, keepLiveConnection } from '../api/liveWorkout';
+import { liveFrameMessage } from '../api/poseFrame';
+import { formatStartedAt } from '../api/workouts';
+import ExerciseGuide from '../components/ExerciseGuide';
+import { needsHorizontalCamera, SETUP_SEC } from '../constants/workoutSetup';
+
+const VERDICT_WAIT_MS = 90000;
+const background = require('../../assets/home/background.png');
+const INK = '#10240c';
+const LIME = '#86F26A';
+const LIME_HOT = '#b6ff98';
+const SALMON = '#E9A394';
+const SALMON_HOT = '#f3c0b4';
+const LABEL = '#61FF49';
+const SHADOW = 4;
+
+function BlockText({ children, size, color = INK, fontsLoaded, wide, onTextLayout }) {
+  return (
+    <Text
+      onTextLayout={onTextLayout}
+      style={{
+        color,
+        fontSize: size,
+        lineHeight: size,
+        letterSpacing: 0,
+        textAlign: 'center',
+        textAlignVertical: 'center',
+        includeFontPadding: false,
+        alignSelf: wide ? 'stretch' : 'center',
+        fontFamily: fontsLoaded ? 'Monolisk' : undefined,
+        transform: fontsLoaded ? [{ translateY: Math.round(size * 0.12) }] : undefined,
+      }}
+    >
+      {children}
+    </Text>
+  );
+}
+
+function ChunkButton({ label, onPress, tone, fontsLoaded, width, size, fit, onLayout }) {
+  const stop = tone === 'stop';
+  const fittedFor = useRef(null);
+  const [fitSize, setFitSize] = useState(size ?? buttonSize(label));
+  const fontSize = fit ? fitSize : (size ?? buttonSize(label));
+  const fontKey = fontsLoaded ? 'monolisk' : 'system';
+  return (
+    <Pressable
+      onPress={onPress}
+      onLayout={onLayout}
+      style={[styles.shadowHost, width ? { width } : null]}
+    >
+      {({ pressed }) => (
+        <>
+          <View style={styles.shadowBlock} />
+          <View
+            style={[
+              styles.chunk,
+              stop ? styles.chunkStop : styles.chunkGo,
+              width ? styles.chunkWide : null,
+              pressed && (stop ? styles.chunkStopHot : styles.chunkGoHot),
+              pressed && styles.chunkPressed,
+            ]}
+          >
+            <BlockText
+              size={fontSize}
+              wide={Boolean(width)}
+              fontsLoaded={fontsLoaded}
+              onTextLayout={fit ? (event) => {
+                if (fittedFor.current === fontKey || !width) {
+                  return;
+                }
+                const textWidth = event.nativeEvent.lines?.[0]?.width;
+                const inner = width - 18;
+                if (!textWidth || inner <= 0) {
+                  return;
+                }
+                fittedFor.current = fontKey;
+                const next = Math.max(18, Math.round(fontSize * (inner / textWidth)));
+                if (next !== fontSize) {
+                  setFitSize(next);
+                }
+              } : undefined}
+            >
+              {label}
+            </BlockText>
+          </View>
+        </>
+      )}
+    </Pressable>
+  );
+}
+
+function buttonSize(label, compact) {
+  if (compact) {
+    return 40;
+  }
+  if (label.includes('\n') || label.length > 6) {
+    return 45;
+  }
+  return 48;
+}
+
+function StatPlaque({ value, label, fontsLoaded }) {
+  return (
+    <View style={styles.stat}>
+      <View style={styles.plaque}>
+        <Text style={[styles.plaqueValue, fontsLoaded && styles.monolisk]}>{value}</Text>
+      </View>
+      <Text style={[styles.statLabel, fontsLoaded && styles.ocr]}>{label}</Text>
+    </View>
+  );
+}
+
+function formatElapsed(totalSeconds) {
+  const safe = Math.max(0, totalSeconds);
+  const minutes = Math.floor(safe / 60);
+  const seconds = safe % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
 
 export default function CameraScreen({ exerciseId }) {
+  const [switchWidth, setSwitchWidth] = useState(0);
+  const [fontsLoaded] = useFonts({
+    Monolisk: require('../../assets/fonts/Monolisk-Black.ttf'),
+    OCRBecker: require('../../assets/fonts/OCRBecker.otf'),
+  });
   const [permission, requestPermission] = useCameraPermissions();
   const [facing, setFacing] = useState('front');
+  const poseCamera = usePoseCamera({
+    isCameraRunning: Boolean(permission?.granted),
+    cameraFacing: facing,
+    skeletonRendering: 'hidden',
+    poseFrameRate: 15,
+  });
 
   const [status, setStatus] = useState('idle');
   const [counter, setCounter] = useState(0);
-  const [errors, setErrors] = useState([]);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [countdown, setCountdown] = useState(SETUP_SEC);
 
   const connection = useRef(null);
   const startedAt = useRef(null);
-  const finished = useRef(false);
+  const statusRef = useRef('idle');
+  const poseFailureShown = useRef(false);
+  const timerRef = useRef(null);
+  const verdictTimer = useRef(null);
+  const packetRef = useRef(null);
+  const revealPending = useRef(false);
+  const handedOff = useRef(false);
+  const settled = useRef(false);
+  const horizontal = needsHorizontalCamera(exerciseId);
 
   useEffect(() => {
-    return () => {
+    statusRef.current = status;
+  }, [status]);
+
+  const stopTimer = () => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const stopVerdictTimer = () => {
+    if (verdictTimer.current) {
+      clearTimeout(verdictTimer.current);
+      verdictTimer.current = null;
+    }
+  };
+
+  useEffect(() => () => {
+    stopTimer();
+    stopVerdictTimer();
+    if (!handedOff.current) {
       connection.current?.close();
-    };
+    }
   }, []);
+
+  const showIdle = () => {
+    stopTimer();
+    stopVerdictTimer();
+    statusRef.current = 'idle';
+    setStatus('idle');
+    setCounter(0);
+    setElapsedSec(0);
+    setCountdown(SETUP_SEC);
+    connection.current = null;
+  };
+
+  const openVerdict = useCallback(() => {
+    if (handedOff.current) {
+      return;
+    }
+    const packet = packetRef.current;
+    if (!packet) {
+      revealPending.current = true;
+      return;
+    }
+    handedOff.current = true;
+    revealPending.current = false;
+    stopTimer();
+    stopVerdictTimer();
+    keepLiveConnection(connection.current);
+    connection.current = null;
+    navigate(routes.workoutResult, {
+      exerciseId,
+      startedAt: startedAt.current,
+      result: packet,
+    });
+  }, [exerciseId]);
+
+  const handlePoseFrame = useCallback((frame) => {
+    if (statusRef.current !== 'running') {
+      return;
+    }
+    connection.current?.sendFrame(liveFrameMessage(frame, LANDMARK_NAMES));
+  }, []);
+
+  const handlePoseFailure = useCallback((failure) => {
+    // Пустой кадр без человека библиотека помечает как unreadableEvent.
+    // Это обычная пауза в начале отсчёта, не поломка камеры.
+    if (
+      failure.reason === 'inferenceRuntime'
+      || failure.reason === 'cameraPermission'
+      || failure.reason === 'unreadableEvent'
+    ) {
+      return;
+    }
+    if (poseFailureShown.current) {
+      return;
+    }
+    poseFailureShown.current = true;
+    console.log('pose_failure', failure.reason);
+    Alert.alert('Камера', 'Не удалось запустить определение позы');
+  }, []);
+
+  const beginExerciseClock = () => {
+    stopTimer();
+    const startedMs = Date.now();
+    setElapsedSec(0);
+    statusRef.current = 'running';
+    setStatus('running');
+    timerRef.current = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedMs) / 1000));
+    }, 250);
+  };
+
+  const beginCountdown = () => {
+    stopTimer();
+    const openedMs = Date.now();
+    setCountdown(SETUP_SEC);
+    statusRef.current = 'countdown';
+    setStatus('countdown');
+    timerRef.current = setInterval(() => {
+      const left = Math.ceil((SETUP_SEC * 1000 - (Date.now() - openedMs)) / 1000);
+      if (left <= 0) {
+        beginExerciseClock();
+        return;
+      }
+      setCountdown(left);
+    }, 200);
+  };
 
   const startWorkout = () => {
     if (connection.current) return;
 
+    statusRef.current = 'connecting';
     setStatus('connecting');
     setCounter(0);
-    setErrors([]);
-    finished.current = false;
+    setElapsedSec(0);
+    setCountdown(SETUP_SEC);
+    packetRef.current = null;
+    revealPending.current = false;
+    handedOff.current = false;
+    settled.current = false;
+    startedAt.current = formatStartedAt(new Date());
 
     try {
-      connection.current = connectLiveWorkout({
+      const next = connectLiveWorkout({
         exerciseId,
 
         onOpen: () => {
-          startedAt.current = new Date().toISOString();
-          setStatus('running');
+          beginCountdown();
         },
 
         onFrame: (data) => {
-          setCounter(data.counter ?? 0);
-          setErrors(data.errors ?? []);
+          if (statusRef.current === 'running') {
+            setCounter(data.counter ?? 0);
+          }
         },
 
-        onResult: (data) => {
-          finished.current = true;
+        onWorkoutFinished: (data) => {
+          packetRef.current = data;
+          if (revealPending.current) {
+            openVerdict();
+          }
+        },
 
-          navigate(routes.workoutResult, {
-            exerciseId,
-            startedAt: startedAt.current,
-            result: data,
-          });
+        onSummaryFailed: () => {
+          revealPending.current = true;
+          openVerdict();
         },
 
         onError: (message) => {
+          if (handedOff.current || settled.current) {
+            return;
+          }
+          if (statusRef.current === 'stopping' || packetRef.current) {
+            revealPending.current = true;
+            openVerdict();
+            if (!handedOff.current) {
+              Alert.alert('Ошибка тренировки', String(message));
+            }
+            return;
+          }
+          settled.current = true;
+          stopTimer();
           Alert.alert('Ошибка тренировки', String(message));
-          setStatus('idle');
-          connection.current?.close();
-          connection.current = null;
+          next.close();
+          showIdle();
         },
 
         onClose: () => {
-          connection.current = null;
-
-          if (!finished.current) {
-            setStatus('idle');
+          if (handedOff.current || settled.current) {
+            return;
           }
+          if (statusRef.current === 'stopping') {
+            revealPending.current = true;
+            openVerdict();
+            if (!handedOff.current) {
+              settled.current = true;
+              Alert.alert('Ошибка тренировки', 'Вердикт не пришёл');
+              next.close();
+              showIdle();
+            }
+            return;
+          }
+          settled.current = true;
+          next.close();
+          showIdle();
         },
       });
+      next.setSummaryStarted(() => {
+        revealPending.current = true;
+        openVerdict();
+      });
+      connection.current = next;
     } catch (error) {
+      statusRef.current = 'idle';
       setStatus('idle');
       Alert.alert('Ошибка', error.message);
     }
   };
 
   const stopWorkout = () => {
-    if (status !== 'running') return;
+    if (status !== 'countdown' && status !== 'running') return;
 
+    statusRef.current = 'stopping';
     setStatus('stopping');
+    stopTimer();
     connection.current?.stop();
+    stopVerdictTimer();
+    verdictTimer.current = setTimeout(() => {
+      revealPending.current = true;
+      openVerdict();
+      if (!handedOff.current) {
+        Alert.alert('Ошибка тренировки', 'Вердикт не пришёл');
+        connection.current?.close();
+        showIdle();
+      }
+    }, VERDICT_WAIT_MS);
   };
 
   if (!permission) {
-    return <View style={styles.container} />;
+    return <View style={styles.screen} />;
   }
+
+  const timeText = status === 'running' || status === 'stopping'
+    ? formatElapsed(elapsedSec)
+    : status === 'countdown' || status === 'connecting'
+      ? `00:${String(countdown).padStart(2, '0')}`
+      : '00:00';
 
   if (!permission.granted) {
     return (
-      <View style={styles.permission}>
-        <Text style={styles.text}>
-          Разрешите доступ к камере
-        </Text>
-
-        <Pressable
-          style={styles.button}
-          onPress={requestPermission}
-        >
-          <Text style={styles.text}>РАЗРЕШИТЬ</Text>
-        </Pressable>
-      </View>
+      <ImageBackground source={background} resizeMode="cover" style={styles.screen}>
+        <StatusBar style="light" />
+        <View style={styles.permission}>
+          <Text style={[styles.permissionText, fontsLoaded && styles.ocr]}>
+            Разрешите доступ к камере
+          </Text>
+          <ChunkButton
+            label="РАЗРЕШИТЬ"
+            size={32}
+            onPress={requestPermission}
+            fontsLoaded={fontsLoaded}
+          />
+        </View>
+      </ImageBackground>
     );
   }
 
   return (
-    <View style={styles.container}>
+    <ImageBackground source={background} resizeMode="cover" style={styles.screen}>
+      <StatusBar style="light" />
       <View style={styles.header}>
-        <Text style={styles.text}>
-          {exerciseId === 6 || exerciseId === 7
-            ? 'СЕКУНДЫ'
-            : 'ПОВТОРЕНИЯ'}
-        </Text>
-
-        <Text style={styles.counter}>{counter}</Text>
-
-        <Text style={styles.text}>
-          {status === 'idle' && 'ГОТОВ К ТРЕНИРОВКЕ'}
-          {status === 'connecting' && 'ПОДКЛЮЧЕНИЕ...'}
-          {status === 'running' && 'ТРЕНИРОВКА ИДЁТ'}
-          {status === 'stopping' && 'ПОЛУЧЕНИЕ РЕЗУЛЬТАТОВ...'}
-        </Text>
+        <StatPlaque value={timeText} label="[ВРЕМЯ]" fontsLoaded={fontsLoaded} />
+        <StatPlaque value={String(counter)} label="[ПОВТОРЫ]" fontsLoaded={fontsLoaded} />
       </View>
 
-      <CameraView
-        style={styles.camera}
-        facing={facing}
-      />
+      <View style={[styles.stage, status === 'idle' && styles.stageIdle]}>
+        <PoseCameraView
+          style={styles.camera}
+          isCameraRunning={poseCamera.isCameraRunning}
+          cameraFacing={poseCamera.cameraFacing}
+          skeletonRendering={poseCamera.skeletonRendering}
+          poseFrameRate={poseCamera.poseFrameRate}
+          onPoseFrame={handlePoseFrame}
+          onPoseFailure={handlePoseFailure}
+        />
+        {status === 'countdown' && horizontal ? <ExerciseGuide /> : null}
+        {status === 'stopping' ? (
+          <ImageBackground source={background} resizeMode="cover" style={styles.verdict}>
+            <ActivityIndicator color={LABEL} size="large" />
+            <Text style={[styles.verdictText, fontsLoaded && styles.ocr]}>ЖДЁМ ВЕРДИКТ ТРЕНЕРА</Text>
+          </ImageBackground>
+        ) : null}
+      </View>
 
-      <View style={styles.controls}>
-        {errors.map((error, index) => (
-          <Text key={index} style={styles.error}>
-            {getErrorLabel(error)}
-          </Text>
-        ))}
-
+      <View style={[styles.controls, status === 'idle' && styles.controlsIdle]}>
         {status === 'idle' && (
           <>
-            <Pressable
-              style={styles.button}
+            <ChunkButton
+              label="СТАРТ"
+              width={switchWidth || undefined}
               onPress={startWorkout}
-            >
-              <Text style={styles.text}>СТАРТ</Text>
-            </Pressable>
-
+              fontsLoaded={fontsLoaded}
+            />
+            <ChunkButton
+              label={'ПЕРЕКЛЮЧИТЬ\nКАМЕРУ'}
+              onLayout={(event) => {
+                const next = Math.round(event.nativeEvent.layout.width);
+                if (next && next !== switchWidth) {
+                  setSwitchWidth(next);
+                }
+              }}
+              onPress={() => setFacing(facing === 'front' ? 'back' : 'front')}
+              fontsLoaded={fontsLoaded}
+            />
             <Pressable
-              style={styles.button}
-              onPress={() =>
-                setFacing(
-                  facing === 'front' ? 'back' : 'front'
-                )
-              }
+              style={styles.back}
+              onPress={() => navigate(routes.exercise, { exerciseId })}
             >
-              <Text style={styles.text}>
-                ПЕРЕКЛЮЧИТЬ КАМЕРУ
-              </Text>
-            </Pressable>
-
-            <Pressable
-              style={styles.button}
-              onPress={() =>
-                navigate(routes.exercise, { exerciseId })
-              }
-            >
-              <Text style={styles.text}>НАЗАД</Text>
+              <Text style={[styles.backText, fontsLoaded && styles.ocr]}>[НАЗАД]</Text>
             </Pressable>
           </>
         )}
 
-        {status === 'running' && (
-          <Pressable
-            style={styles.stopButton}
+        {(status === 'countdown' || status === 'running') && (
+          <ChunkButton
+            label="СТОП"
+            tone="stop"
             onPress={stopWorkout}
-          >
-            <Text style={styles.stopText}>СТОП</Text>
-          </Pressable>
+            fontsLoaded={fontsLoaded}
+          />
         )}
       </View>
-    </View>
+    </ImageBackground>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  screen: {
+    flex: 1,
+    backgroundColor: '#021601',
+  },
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    paddingTop: 28,
+    paddingHorizontal: 12,
+    paddingBottom: 6,
+  },
+  stat: {
+    alignItems: 'center',
+    gap: 2,
+  },
+  plaque: {
+    minHeight: 54,
+    borderWidth: 3,
+    borderColor: '#111111',
+    borderRadius: 14,
+    backgroundColor: LIME,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  plaqueValue: {
+    color: INK,
+    fontSize: 34,
+    lineHeight: 40,
+    textAlign: 'center',
+    textAlignVertical: 'center',
+    includeFontPadding: false,
+    transform: [{ translateY: 4 }],
+  },
+  monolisk: {
+    fontFamily: 'Monolisk',
+  },
+  statLabel: {
+    color: LABEL,
+    fontSize: 18,
+    lineHeight: 20,
+    textAlign: 'center',
+  },
+  ocr: {
+    fontFamily: 'OCRBecker',
+  },
+  stage: {
     flex: 1,
     backgroundColor: '#000000',
+  },
+  stageIdle: {
+    flex: 0,
+    height: '48%',
   },
   camera: {
     flex: 1,
   },
-  header: {
-    paddingTop: 40,
-    paddingBottom: 15,
+  controls: {
     alignItems: 'center',
-    gap: 8,
+    paddingTop: 12,
+    paddingBottom: 16,
+    gap: 14,
   },
-  counter: {
-    color: '#22FF00',
-    fontSize: 48,
-    fontWeight: 'bold',
+  controlsIdle: {
+    flex: 1,
+    justifyContent: 'flex-start',
+    paddingTop: 8,
+    paddingBottom: 83,
+    gap: 6,
+  },
+  shadowHost: {
+    alignSelf: 'center',
+    marginRight: SHADOW,
+    marginBottom: SHADOW,
+  },
+  chunkPressed: {
+    transform: [{ translateX: SHADOW }, { translateY: SHADOW }],
+  },
+  shadowBlock: {
+    position: 'absolute',
+    left: SHADOW,
+    top: SHADOW,
+    right: -SHADOW,
+    bottom: -SHADOW,
+    borderRadius: 18,
+    backgroundColor: '#000000',
+  },
+  chunk: {
+    borderWidth: 3,
+    borderColor: '#10240c',
+    borderRadius: 16,
+    paddingVertical: 10,
+    paddingHorizontal: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  chunkWide: {
+    alignSelf: 'stretch',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  chunkGo: {
+    backgroundColor: LIME,
+  },
+  chunkGoHot: {
+    backgroundColor: LIME_HOT,
+  },
+  chunkStop: {
+    backgroundColor: SALMON,
+    borderColor: '#5c2a24',
+  },
+  chunkStopHot: {
+    backgroundColor: SALMON_HOT,
+  },
+  back: {
+    marginTop: 'auto',
+    alignItems: 'center',
+    paddingTop: 2,
+  },
+  backText: {
+    color: LABEL,
+    fontSize: 18,
   },
   permission: {
     flex: 1,
-    backgroundColor: '#000000',
     justifyContent: 'center',
     alignItems: 'center',
-    padding: 20,
+    paddingHorizontal: 28,
+    gap: 18,
   },
-  controls: {
-    padding: 20,
-    gap: 12,
-    backgroundColor: '#000000',
-  },
-  button: {
-    borderWidth: 1,
-    borderColor: '#22FF00',
-    padding: 15,
-    alignItems: 'center',
-  },
-  text: {
-    color: '#22FF00',
-    fontSize: 16,
+  permissionText: {
+    color: LABEL,
+    fontSize: 18,
     textAlign: 'center',
   },
-  stopButton: {
-    borderWidth: 1,
-    borderColor: '#FF3333',
-    padding: 15,
+  verdict: {
+    ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
+    justifyContent: 'center',
+    gap: 16,
+    padding: 24,
   },
-  stopText: {
-    color: '#FF3333',
-    fontSize: 18,
-  },
-  error: {
-    color: '#FF3333',
-    fontSize: 16,
+  verdictText: {
+    color: LABEL,
+    fontSize: 22,
     textAlign: 'center',
   },
 });

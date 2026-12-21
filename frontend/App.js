@@ -1,24 +1,70 @@
 import { useEffect, useState } from 'react';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { VideoView } from 'expo-video';
+import { bindCoachPlayer } from './src/audio/coachClips';
+import { NO_SERVER_MESSAGE, resetApiUrl, selectApiUrl } from './src/api/client';
 import { routes, subscribe } from './src/navigation/routes';
 import ExerciseScreen from './src/screens/ExerciseScreen';
 import HistoryScreen from './src/screens/HistoryScreen';
 import HomeScreen from './src/screens/HomeScreen';
 import LoginScreen from './src/screens/LoginScreen';
+import PasswordResetScreen from './src/screens/PasswordResetScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
 import WorkoutResultScreen from './src/screens/WorkoutResultScreen';
 import CameraScreen from './src/screens/CameraScreen';
 
+function CoachAudioHost() {
+  const [player, setPlayer] = useState(null);
+
+  useEffect(() => bindCoachPlayer(setPlayer), []);
+
+  if (!player) {
+    return null;
+  }
+
+  return (
+      <VideoView
+        player={player}
+        style={styles.hiddenAudio}
+        nativeControls={false}
+        surfaceType="textureView"
+        pointerEvents="none"
+      />
+  );
+}
+
 export default function App() {
   const [screen, setScreen] = useState({ route: routes.register, params: {} });
+  const [serverState, setServerState] = useState('checking');
+  const [serverAttempt, setServerAttempt] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    selectApiUrl()
+      .then(() => {
+        if (active) {
+          setServerState('ready');
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setServerState('down');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [serverAttempt]);
 
   useEffect(() => subscribe((route, params) => {
-    // routes.profile, routes.camera и routes.passwordReset сюда пока не входят.
+    // routes.profile сюда пока не входит.
     // Кнопки уже шлют navigate с этими именами. Экран подключается
     // добавлением ветки на нужный route.
     if (
       route === routes.register
       || route === routes.login
+      || route === routes.passwordReset
       || route === routes.home
       || route === routes.history
       || route === routes.exercise
@@ -32,6 +78,8 @@ export default function App() {
   let current = <RegisterScreen />;
   if (screen.route === routes.login) {
     current = <LoginScreen />;
+  } else if (screen.route === routes.passwordReset) {
+    current = <PasswordResetScreen />;
   } else if (screen.route === routes.home) {
     current = <HomeScreen />;
   } else if (screen.route === routes.history) {
@@ -54,10 +102,67 @@ export default function App() {
   );
 }
 
+  if (serverState === 'checking') {
+    return (
+      <View style={styles.boot}>
+        <ActivityIndicator color="#22FF00" />
+        <StatusBar style="light" />
+      </View>
+    );
+  }
+
+  if (serverState === 'down') {
+    return (
+      <View style={styles.boot}>
+        <Text style={styles.bootText}>{NO_SERVER_MESSAGE}</Text>
+        <Pressable
+          style={styles.bootButton}
+          onPress={() => {
+            resetApiUrl();
+            setServerState('checking');
+            setServerAttempt((attempt) => attempt + 1);
+          }}
+        >
+          <Text style={styles.bootText}>ПОВТОРИТЬ</Text>
+        </Pressable>
+        <StatusBar style="light" />
+      </View>
+    );
+  }
+
   return (
     <>
       {current}
+      <CoachAudioHost />
       <StatusBar style="auto" />
     </>
   );
 }
+
+const styles = StyleSheet.create({
+  boot: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 16,
+    padding: 24,
+    backgroundColor: '#000000',
+  },
+  bootText: {
+    color: '#22FF00',
+    fontSize: 16,
+    textAlign: 'center',
+  },
+  bootButton: {
+    borderWidth: 1,
+    borderColor: '#22FF00',
+    paddingVertical: 12,
+    paddingHorizontal: 20,
+  },
+  hiddenAudio: {
+    position: 'absolute',
+    width: 2,
+    height: 2,
+    opacity: 0,
+  },
+});
