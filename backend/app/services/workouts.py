@@ -37,6 +37,9 @@ async def create_workout(
         started_at=_as_naive_utc(data.started_at),
         duration_sec=data.duration_sec,
         total_reps=data.total_reps,
+        correct_reps=data.correct_reps,
+        incorrect_reps=data.incorrect_reps,
+        unassessed_reps=data.unassessed_reps,
     )
     db.add(workout)
     await db.flush()
@@ -97,6 +100,9 @@ async def list_workouts_on_date(
             started_at=workout.started_at,
             duration_sec=workout.duration_sec,
             total_reps=workout.total_reps,
+            correct_reps=workout.correct_reps,
+            incorrect_reps=workout.incorrect_reps,
+            unassessed_reps=workout.unassessed_reps,
             error_count=sum(error.error_count for error in workout.session_errors),
         )
         for workout in workouts.all()

@@ -20,13 +20,19 @@ def _streak_days(workout_dates: set[date], today: date) -> int:
         cursor -= timedelta(days=1)
     return streak
 
-# Процент ошибок в тренировке
+# Процент неправильных повторений среди оценённых. Сначала суммы, потом деление.
 def _error_rate(workouts: list[WorkoutSession]) -> float | None:
-    total_reps = sum(workout.total_reps for workout in workouts)
-    if total_reps == 0:
+    assessed = [
+        workout
+        for workout in workouts
+        if workout.correct_reps is not None and workout.incorrect_reps is not None
+    ]
+    incorrect_reps = sum(workout.incorrect_reps for workout in assessed)
+    correct_reps = sum(workout.correct_reps for workout in assessed)
+    assessed_reps = correct_reps + incorrect_reps
+    if assessed_reps == 0:
         return None
-    total_errors = sum(error.error_count for workout in workouts for error in workout.session_errors)
-    return round(total_errors / total_reps * 100, 1)
+    return round(incorrect_reps / assessed_reps * 100, 1)
 
 
 def _top_error(workouts: list[WorkoutSession]) -> tuple[str | None, float | None]:

@@ -37,6 +37,21 @@ class WorkoutSession(Base):
         nullable=False,
         comment="Number of repetitions.",
     )
+    correct_reps: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="Correct repetitions, or good hold seconds for timed exercises.",
+    )
+    incorrect_reps: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="Incorrect repetitions, or bad hold seconds for timed exercises.",
+    )
+    unassessed_reps: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="Unassessed repetitions, or unassessed hold seconds for timed exercises.",
+    )
 
     user: Mapped["User"] = relationship(back_populates="workout_sessions")
     exercise: Mapped["Exercise"] = relationship(back_populates="workout_sessions")

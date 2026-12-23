@@ -15,11 +15,11 @@ class StatsRead(BaseModel):
     )
     error_rate_percent: float | None = Field(
         default=None,
-        description="Процент ошибок на повторение за последние 30 дней: сумма error_count / сумма total_reps * 100. null, если повторений не было.",
+        description="Процент неправильных повторений за последние 30 дней: сумма incorrect_reps / (сумма correct_reps + сумма incorrect_reps) * 100. Сначала складываются количества, затем считается процент. Тренировки без сохранённой разбивки не входят в расчёт. null, если оценённых повторений не было.",
     )
     previous_error_rate_percent: float | None = Field(  
         default=None,
-        description="Тот же процент за предыдущие 30 дней. null, если в том окне не было повторений.",
+        description="Тот же процент за предыдущие 30 дней. null, если в том окне не было оценённых повторений.",
     )
     top_error_type: str | None = Field(
         default=None,

@@ -110,3 +110,47 @@
 - `WS /workouts/live`, 33 точки — `counter` 0, `errors` пустой, `speech` пустой
 - `WS /workouts/live`, `stop` — `workout_finished`, `exercise_id` 1, `total_reps` 0, `duration_sec` 0, пустой список ошибок
 - затем события `summary_generating`, ещё один `audio_offer` и `summary_failed` с причиной `llm_disabled_or_empty_workout`
+
+## 23 декабря 2026, разбивка повторений
+
+Повод: в `workout_sessions` добавлены nullable-поля `correct_reps`, `incorrect_reps` и `unassessed_reps`. `POST /workouts` сохраняет их, история отдаёт, процент в статистике считается по неправильным повторениям среди оценённых. Сервер `http://127.0.0.1:8000`, пользователь `test_user@example.com`.
+
+Сценарий: вход, сброс пароля для неизвестного адреса, список упражнений, сохранение тренировки без новой разбивки, сохранение приседания 6/3/1 при сумме ошибок 8, сохранение планки 20/8/2 секунд, отказ при неполной и несогласованной разбивке, день истории, статистика, удаление созданных тренировок.
+
+Ошибок нет.
+
+- `POST /auth/login` — 200
+- `GET /auth/me` — 200
+- `GET /exercises` — 200, 13 упражнений
+- `POST /auth/password-reset` для неизвестного email — 404, `detail`: `No user with this email was found`
+- `POST /workouts` без новых полей — 201, `correct_reps`, `incorrect_reps` и `unassessed_reps` равны `null`, ошибка техники сохранена
+- `POST /workouts` приседание — 201, `correct_reps` 6, `incorrect_reps` 3, `unassessed_reps` 1, `error_count` 8
+- `POST /workouts` планка, упражнение 6 — 201, `total_reps` 30, разбивка 20/8/2
+- `POST /workouts` только с `incorrect_reps` — 422
+- `POST /workouts`, сумма разбивки не равна `total_reps` — 422
+- `GET /workouts?date=` — 200, история содержит новые поля и прежнюю сумму ошибок
+- `GET /stats` — 200, `error_rate_percent` 29.7: `(3 + 8) / (6 + 3 + 20 + 8) * 100`
+- `DELETE /workouts/{session_id}` — 204 для трёх созданных тренировок
+- `GET /workouts?date=` после удаления — 200, созданных тренировок в списке нет
+
+## 23 декабря 2026, повторная проверка разбивки повторений
+
+Повод: повторный прогон после изменения схем и сервисов тренировок и статистики. Сервер `http://127.0.0.1:8000`, пользователь `test_user@example.com`.
+
+Сценарий: вход, `GET /auth/me`, список упражнений, сброс пароля для неизвестного адреса, сохранение тренировки без новой разбивки, сохранение приседания и планки с разбивкой, отказ при неполной и несогласованной разбивке, день истории, статистика, удаление созданных тренировок.
+
+Ошибок нет.
+
+- `POST /auth/login` — 200
+- `GET /auth/me` — 200
+- `GET /exercises` — 200, 13 упражнений
+- `POST /auth/password-reset` для неизвестного email — 404, `detail`: `No user with this email was found`
+- `POST /workouts` без новых полей — 201, `correct_reps`, `incorrect_reps` и `unassessed_reps` равны `null`
+- `POST /workouts` приседание — 201, разбивка 6/3/1, `error_count` 8
+- `POST /workouts` планка, упражнение 6 — 201, `total_reps` 30, разбивка 20/8/2
+- `POST /workouts` только с `incorrect_reps` — 422
+- `POST /workouts`, сумма разбивки не равна `total_reps` — 422
+- `GET /workouts?date=` — 200, история содержит новые поля
+- `GET /stats` — 200, `error_rate_percent` 29.7
+- `DELETE /workouts/{session_id}` — 204 для трёх созданных тренировок
+- `GET /workouts?date=` после удаления — 200, созданных тренировок в списке нет
