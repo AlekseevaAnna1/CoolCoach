@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useFonts } from 'expo-font';
 import { StatusBar } from 'expo-status-bar';
 import {
+  Image,
   ImageBackground,
   Pressable,
   ScrollView,
@@ -13,10 +14,10 @@ import {
 import { ApiError } from '../api/client';
 import { loadStats, loadWorkoutsOnDate } from '../api/history';
 import BottomBar, { TAB_BAR_HEIGHT_RATIO } from '../components/BottomBar';
-// import { getErrorLabel } from '../constants/errorLabels';
+import { getErrorLabel } from '../constants/errorLabels';
 
 const background = require('../../assets/home/background.png');
-// const growthArt = require('../../assets/history/growth.png');
+const growthArt = require('../../assets/history/growth.png');
 const LIME = '#8BEA87';
 const INK = '#012D04';
 
@@ -76,10 +77,16 @@ function formatClock(startedAt) {
 }
 
 function errorPercent(workout) {
-  if (!workout.total_reps) {
+  const correct = workout.correct_reps;
+  const incorrect = workout.incorrect_reps;
+  if (correct == null || incorrect == null) {
     return null;
   }
-  return Math.round((workout.error_count / workout.total_reps) * 100);
+  const assessed = Number(correct) + Number(incorrect);
+  if (!Number.isFinite(assessed) || assessed <= 0) {
+    return null;
+  }
+  return Math.round((Number(incorrect) / assessed) * 100);
 }
 
 function sortWorkouts(workouts) {
@@ -190,7 +197,7 @@ export default function HistoryScreen() {
   }
 
   const cells = monthCells(year, monthIndex);
-  // const zoneLabel = topErrorType ? getErrorLabel(topErrorType) : 'нет данных';
+  const zoneLabel = topErrorType ? getErrorLabel(topErrorType) : 'нет данных';
 
   return (
     <ImageBackground source={background} resizeMode="cover" style={styles.screen}>
@@ -270,13 +277,30 @@ export default function HistoryScreen() {
             </Text>
           </View>
         </View>
+        
+        <View style={[styles.growth, { width: width - 32 }]}>
+    <Image
+        source={growthArt}
+        resizeMode="stretch"
+        style={[
+            styles.growthArt,
+            {
+                width: width - 32,
+                height: (width - 32) * 362 / 845,
+            },
+        ]}
+    />
 
-        {/*
-        <View style={styles.growth}>
-          <Image source={growthArt} resizeMode="stretch" style={styles.growthArt} />
-          <Text style={[styles.growthBody, ocr]}>{zoneLabel}</Text>
-        </View>
-        */}
+    <View style={styles.growthDark}>
+        <Text
+            numberOfLines={2}
+            adjustsFontSizeToFit
+            style={[styles.growthBody, ocr]}
+        >
+            {zoneLabel}
+        </Text>
+     </View>
+    </View>
 
         <Text style={[styles.listTitle, monthFont]}>упражнения</Text>
         {status ? <Text style={[styles.status, ocr]}>{status}</Text> : null}
@@ -335,9 +359,10 @@ const styles = StyleSheet.create({
   },
   monthTitle: {
     color: LIME,
-    fontSize: 34,
-    lineHeight: 40,
+    fontSize: 42,
+    lineHeight: 48,
     textAlign: 'center',
+    marginTop: 12,
   },
   calendarRow: {
     flexDirection: 'row',
@@ -466,25 +491,31 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   growth: {
-    justifyContent: 'flex-end',
+    width: '100%',
   },
   growthArt: {
     width: '100%',
-    aspectRatio: 927 / 380,
+    aspectRatio: 845 / 362,
+  },
+  growthDark: {
+    position: 'absolute',
+    left: 12,
+    right: 12,
+    top: '44.8%',
+    bottom: '0.3%',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   growthBody: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    bottom: 18,
     color: LIME,
-    fontSize: 20,
+    fontSize: 22,
+    lineHeight: 26,
     textAlign: 'center',
   },
   listTitle: {
     color: LIME,
-    fontSize: 32,
-    lineHeight: 38,
+    fontSize: 40,
+    lineHeight: 46,
     textAlign: 'center',
     textDecorationLine: 'underline',
   },

@@ -8,13 +8,61 @@
 // Авторизация на этих двух запросах не нужна. Новый пароль передаётся только
 // на втором шаге.
 
+import { File, Paths } from 'expo-file-system';
 import { request } from './client';
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const EMAIL_TAKEN = 'Такой email уже зарегистрирован';
 const BAD_LOGIN = 'Неверный email или пароль';
+const SESSION_FILE = 'coolcoach-session.json';
 
 let session = null;
+
+function sessionFile() {
+  return new File(Paths.document, SESSION_FILE);
+}
+
+async function saveStoredToken(token) {
+  if (!token || !token.access_token) {
+    return;
+  }
+  const file = sessionFile();
+  file.create({ overwrite: true, intermediates: true });
+  await file.write(JSON.stringify({
+    access_token: token.access_token,
+    token_type: token.token_type || 'bearer',
+  }));
+}
+
+async function readStoredToken() {
+  try {
+    const file = sessionFile();
+    if (!file.exists) {
+      return null;
+    }
+    const data = await file.json();
+    if (!data || typeof data.access_token !== 'string' || !data.access_token) {
+      return null;
+    }
+    return {
+      access_token: data.access_token,
+      token_type: data.token_type || 'bearer',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function clearStoredToken() {
+  try {
+    const file = sessionFile();
+    if (file.exists) {
+      file.delete();
+    }
+  } catch {
+    // Файл уже отсутствует или недоступен.
+  }
+}
 
 export function getSessionUser() {
   return session ? session.user : null;
@@ -22,6 +70,30 @@ export function getSessionUser() {
 
 export function getAccessToken() {
   return session && session.token ? session.token.access_token : null;
+}
+
+export async function logoutUser() {
+  session = null;
+  await clearStoredToken();
+}
+
+// Читает сохранённый токен, проверяет его через GET /auth/me и поднимает сессию.
+export async function restoreSession() {
+  const token = await readStoredToken();
+  if (!token) {
+    session = null;
+    return false;
+  }
+
+  try {
+    const user = await request('/auth/me', { token: token.access_token });
+    session = { token, user };
+    return true;
+  } catch {
+    session = null;
+    await clearStoredToken();
+    return false;
+  }
 }
 
 export function validateName(name) {
@@ -180,6 +252,38 @@ export async function confirmPasswordReset({ token, password, repeat }) {
   }
 }
 
+export async function updateEmail(email) {
+  const emailError = validateEmail(email ?? '');
+  if (emailError) {
+    return { ok: false, error: emailError };
+  }
+
+  const token = getAccessToken();
+  if (!token) {
+    return { ok: false, error: 'Нужно войти заново' };
+  }
+
+  try {
+    const user = await request('/auth/me', {
+      method: 'PATCH',
+      token,
+      body: { email: email.trim() },
+    });
+    if (session) {
+      session = { ...session, user };
+    }
+    return { ok: true, user };
+  } catch (requestError) {
+    if (requestError && requestError.status === 401) {
+      return { ok: false, error: 'Нужно войти заново' };
+    }
+    return {
+      ok: false,
+      error: authErrorMessage(requestError, 'Не удалось сменить почту'),
+    };
+  }
+}
+
 export async function loginUser({ email, password }) {
   const emailError = validateEmail(email ?? '');
   const passwordError = validatePassword(password ?? '');
@@ -198,9 +302,11 @@ export async function loginUser({ email, password }) {
     });
     const user = await request('/auth/me', { token: token.access_token });
     session = { token, user };
+    await saveStoredToken(token);
     return { ok: true, token, user };
   } catch (requestError) {
     session = null;
+    await clearStoredToken();
     return {
       ok: false,
       error: authErrorMessage(requestError, 'Не удалось войти'),

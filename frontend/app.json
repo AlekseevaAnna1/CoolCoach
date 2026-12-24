@@ -17,9 +17,9 @@
         "android.permission.RECORD_AUDIO"
       ],
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundColor": "#3CB235",
         "backgroundImage": "./assets/android-icon-background.png",
+        "foregroundImage": "./assets/android-icon-foreground.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       }
     },
@@ -35,7 +35,8 @@
       "expo-video",
       "expo-status-bar",
       ["expo-mediapipe-pose", "Разрешите камеру, чтобы оценивать упражнение."],
-      "./plugins/withCleartext"
+      "./plugins/withCleartext",
+      "./plugins/withMediaPipeAndroid"
     ]
   }
 }

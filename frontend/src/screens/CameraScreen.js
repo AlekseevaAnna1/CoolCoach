@@ -6,6 +6,8 @@ import {
   StyleSheet,
   Alert,
   ActivityIndicator,
+  Linking,
+  AppState,
   ImageBackground,
 } from 'react-native';
 import { useFonts } from 'expo-font';
@@ -22,6 +24,12 @@ import ExerciseGuide from '../components/ExerciseGuide';
 import { needsHorizontalCamera, SETUP_SEC } from '../constants/workoutSetup';
 
 const VERDICT_WAIT_MS = 90000;
+const FATAL_POSE_FAILURES = new Set([
+  'modelLoad',
+  'nativeViewInitialization',
+  'cameraConfiguration',
+  'cameraRuntime',
+]);
 const background = require('../../assets/home/background.png');
 const INK = '#10240c';
 const LIME = '#86F26A';
@@ -140,13 +148,30 @@ export default function CameraScreen({ exerciseId }) {
     Monolisk: require('../../assets/fonts/Monolisk-Black.ttf'),
     OCRBecker: require('../../assets/fonts/OCRBecker.otf'),
   });
-  const [permission, requestPermission] = useCameraPermissions();
+  const [permission, requestPermission, getPermission] = useCameraPermissions();
+  useEffect(() => {
+    const subscription = AppState.addEventListener(
+        'change',
+        (nextAppState) => {
+            if (nextAppState === 'active') {
+                getPermission();
+            }
+        }
+    );
+
+    return () => subscription.remove();
+}, [getPermission]);
   const [facing, setFacing] = useState('front');
+  const [cameraSessionKey, setCameraSessionKey] = useState(0);
+  const [posePipelineReady, setPosePipelineReady] = useState(false);
+  const cameraSessionRef = useRef(0);
   const poseCamera = usePoseCamera({
     isCameraRunning: Boolean(permission?.granted),
     cameraFacing: facing,
     skeletonRendering: 'hidden',
     poseFrameRate: 15,
+    poseModel: 'full',
+    poseDelegate: 'gpu',
   });
 
   const [status, setStatus] = useState('idle');
@@ -225,14 +250,38 @@ export default function CameraScreen({ exerciseId }) {
     });
   }, [exerciseId]);
 
+  const bumpCameraSession = useCallback(() => {
+    cameraSessionRef.current += 1;
+    const nextSession = cameraSessionRef.current;
+    setCameraSessionKey(nextSession);
+    setPosePipelineReady(false);
+    poseFailureShown.current = false;
+    return nextSession;
+  }, []);
+
+  const switchCameraFacing = useCallback(() => {
+    bumpCameraSession();
+    setFacing((current) => (current === 'front' ? 'back' : 'front'));
+  }, [bumpCameraSession]);
+
   const handlePoseFrame = useCallback((frame) => {
+    if (cameraSessionKey !== cameraSessionRef.current) {
+      return;
+    }
+
+    setPosePipelineReady(true);
+
     if (statusRef.current !== 'running') {
       return;
     }
     connection.current?.sendFrame(liveFrameMessage(frame, LANDMARK_NAMES));
-  }, []);
+  }, [cameraSessionKey]);
 
   const handlePoseFailure = useCallback((failure) => {
+    if (cameraSessionKey !== cameraSessionRef.current) {
+      return;
+    }
+
     // Пустой кадр без человека библиотека помечает как unreadableEvent.
     // Это обычная пауза в начале отсчёта, не поломка камеры.
     if (
@@ -242,13 +291,20 @@ export default function CameraScreen({ exerciseId }) {
     ) {
       return;
     }
+    const reason = failure?.reason ?? 'unknown';
+    if (FATAL_POSE_FAILURES.has(reason)) {
+      setPosePipelineReady(false);
+    }
     if (poseFailureShown.current) {
       return;
     }
     poseFailureShown.current = true;
-    console.log('pose_failure', failure.reason);
-    Alert.alert('Камера', 'Не удалось запустить определение позы');
-  }, []);
+    console.log('pose_failure', reason);
+    Alert.alert(
+      'Камера',
+      `Не удалось запустить определение позы (${reason}). Попробуйте переключить камеру.`,
+    );
+  }, [cameraSessionKey]);
 
   const beginExerciseClock = () => {
     stopTimer();
@@ -279,6 +335,13 @@ export default function CameraScreen({ exerciseId }) {
 
   const startWorkout = () => {
     if (connection.current) return;
+    if (!posePipelineReady) {
+      Alert.alert(
+        'Камера',
+        'Дождитесь инициализации камеры и определения позы или переключите камеру.',
+      );
+      return;
+    }
 
     statusRef.current = 'connecting';
     setStatus('connecting');
@@ -399,22 +462,49 @@ export default function CameraScreen({ exerciseId }) {
 
   if (!permission.granted) {
     return (
-      <ImageBackground source={background} resizeMode="cover" style={styles.screen}>
-        <StatusBar style="light" />
-        <View style={styles.permission}>
-          <Text style={[styles.permissionText, fontsLoaded && styles.ocr]}>
-            Разрешите доступ к камере
-          </Text>
-          <ChunkButton
-            label="РАЗРЕШИТЬ"
-            size={32}
-            onPress={requestPermission}
-            fontsLoaded={fontsLoaded}
-          />
-        </View>
-      </ImageBackground>
+        <ImageBackground
+            source={background}
+            resizeMode="cover"
+            style={styles.screen}
+        >
+            <StatusBar style="light" />
+
+            <View style={styles.permission}>
+                <Text style={[styles.permissionText, fontsLoaded && styles.ocr]}>
+                    Разрешите доступ к камере
+                </Text>
+
+                <ChunkButton
+                    label="РАЗРЕШИТЬ"
+                    size={60}
+                    onPress={async () => {
+                        const current = await getPermission();
+
+                        if (current.granted) {
+                            return;
+                        }
+
+                        const result = await requestPermission();
+
+                        if (!result.granted && !result.canAskAgain) {
+                            await Linking.openSettings();
+                        }
+                    }}
+                    fontsLoaded={fontsLoaded}
+                />
+
+                <Pressable
+                    style={styles.permissionBack}
+                    onPress={() => navigate(routes.exercise, { exerciseId })}
+                >
+                    <Text style={[styles.backText, fontsLoaded && styles.ocr]}>
+                        [НАЗАД]
+                    </Text>
+                </Pressable>
+            </View>
+        </ImageBackground>
     );
-  }
+}
 
   return (
     <ImageBackground source={background} resizeMode="cover" style={styles.screen}>
@@ -426,9 +516,12 @@ export default function CameraScreen({ exerciseId }) {
 
       <View style={[styles.stage, status === 'idle' && styles.stageIdle]}>
         <PoseCameraView
+          key={`${facing}-${cameraSessionKey}`}
           style={styles.camera}
           isCameraRunning={poseCamera.isCameraRunning}
           cameraFacing={poseCamera.cameraFacing}
+          poseModel={poseCamera.poseModel}
+          poseDelegate={poseCamera.poseDelegate}
           skeletonRendering={poseCamera.skeletonRendering}
           poseFrameRate={poseCamera.poseFrameRate}
           onPoseFrame={handlePoseFrame}
@@ -460,7 +553,7 @@ export default function CameraScreen({ exerciseId }) {
                   setSwitchWidth(next);
                 }
               }}
-              onPress={() => setFacing(facing === 'front' ? 'back' : 'front')}
+              onPress={switchCameraFacing}
               fontsLoaded={fontsLoaded}
             />
             <Pressable

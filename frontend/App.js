@@ -3,12 +3,14 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-nati
 import { StatusBar } from 'expo-status-bar';
 import { VideoView } from 'expo-video';
 import { bindCoachPlayer } from './src/audio/coachClips';
+import { restoreSession } from './src/api/auth';
 import { NO_SERVER_MESSAGE, resetApiUrl, selectApiUrl } from './src/api/client';
 import { routes, subscribe } from './src/navigation/routes';
 import ExerciseScreen from './src/screens/ExerciseScreen';
 import HistoryScreen from './src/screens/HistoryScreen';
 import HomeScreen from './src/screens/HomeScreen';
 import LoginScreen from './src/screens/LoginScreen';
+import ProfileScreen from './src/screens/ProfileScreen';
 import PasswordResetScreen from './src/screens/PasswordResetScreen';
 import RegisterScreen from './src/screens/RegisterScreen';
 import WorkoutResultScreen from './src/screens/WorkoutResultScreen';
@@ -42,10 +44,15 @@ export default function App() {
   useEffect(() => {
     let active = true;
     selectApiUrl()
-      .then(() => {
-        if (active) {
-          setServerState('ready');
+      .then(() => restoreSession())
+      .then((restored) => {
+        if (!active) {
+          return;
         }
+        if (restored) {
+          setScreen({ route: routes.home, params: {} });
+        }
+        setServerState('ready');
       })
       .catch(() => {
         if (active) {
@@ -58,7 +65,6 @@ export default function App() {
   }, [serverAttempt]);
 
   useEffect(() => subscribe((route, params) => {
-    // routes.profile сюда пока не входит.
     // Кнопки уже шлют navigate с этими именами. Экран подключается
     // добавлением ветки на нужный route.
     if (
@@ -66,6 +72,7 @@ export default function App() {
       || route === routes.login
       || route === routes.passwordReset
       || route === routes.home
+      || route === routes.profile
       || route === routes.history
       || route === routes.exercise
       || route === routes.workoutResult
@@ -82,6 +89,8 @@ export default function App() {
     current = <PasswordResetScreen />;
   } else if (screen.route === routes.home) {
     current = <HomeScreen />;
+  } else if (screen.route === routes.profile) {
+    current = <ProfileScreen />;
   } else if (screen.route === routes.history) {
     current = <HistoryScreen />;
   } else if (screen.route === routes.exercise) {

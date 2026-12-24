@@ -7,9 +7,9 @@ import { loadExercise } from '../api/home';
 import { parseExerciseText } from '../api/parseExerciseText';
 import { navigate, routes } from '../navigation/routes';
 
-const INK = '#062801';
+const INK = '#002006';
 const LIME = '#5DFA65';
-const PAGE = '#3DDC43';
+const PAGE = '#43a038';
 const PANEL = '#9DFF98';
 const GRID = 'rgba(6, 40, 1, 0.18)';
 
@@ -40,12 +40,9 @@ function DottedRule() {
 export default function ExerciseScreen({ exerciseId }) {
   const [fontsLoaded] = useFonts({
     OCRBecker: require('../../assets/fonts/OCRBecker.otf'),
+    MonoliskBold: require('../../assets/fonts/Monolisk-Bold.ttf'),
   });
   const font = fontsLoaded ? styles.font : null;
-
-  if (!fontsLoaded) {
-    return <View style={styles.screen} />;
-  }
   const [exercise, setExercise] = useState(null);
   const [status, setStatus] = useState('Загрузка…');
   const text = useMemo(
@@ -91,12 +88,14 @@ export default function ExerciseScreen({ exerciseId }) {
           onPress={() => navigate(routes.home)}
           style={styles.back}
         >
-          <Text style={[styles.backText, font]}>НАЗАД</Text>
+          <Text style={[styles.backText, font]}>[НАЗАД]</Text>
         </Pressable>
 
         {exercise ? (
           <>
-            <Text style={[styles.title, font]}>{exercise.name.toUpperCase()}</Text>
+            <Text style={styles.title}>
+               {exercise.name.toUpperCase()}
+            </Text>
 
             <View style={styles.panelWrap}>
               <View style={styles.panelShadow} />
@@ -170,18 +169,20 @@ const styles = StyleSheet.create({
     fontSize: 16,
   },
   title: {
+    fontFamily: 'MonoliskBold',
     color: INK,
-    fontSize: 42,
-    lineHeight: 48,
+    fontSize: 59,
+    lineHeight: 60,
     textAlign: 'center',
     textDecorationLine: 'underline',
     textDecorationColor: INK,
+
   },
   panelWrap: {
-    marginTop: 8,
+    marginTop: -20,
     marginRight: 8,
     marginBottom: 8,
-  },
+},
   panelShadow: {
     position: 'absolute',
     top: 8,

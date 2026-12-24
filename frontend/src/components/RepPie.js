@@ -1,7 +1,8 @@
 import { StyleSheet, Text, View } from 'react-native';
 import Svg, { ClipPath, Defs, G, Path, Rect } from 'react-native-svg';
 
-const BOX = 280;
+export const CHART_PLAQUE_WIDTH = 280;
+const BOX = CHART_PLAQUE_WIDTH;
 const CENTER = BOX / 2;
 const OUTER = 100;
 const INNER = 72;

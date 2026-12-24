@@ -13,6 +13,7 @@ import {
   View,
 } from 'react-native';
 import { ApiError } from '../api/client';
+import { logoutUser } from '../api/auth';
 import { loadCurrentUser, loadExercises } from '../api/home';
 import BottomBar, { TAB_BAR_HEIGHT_RATIO } from '../components/BottomBar';
 import { ALL_MUSCLES, MUSCLE_FILTERS, muscleLabel } from '../constants/muscleGroups';
@@ -20,8 +21,7 @@ import { navigate, routes } from '../navigation/routes';
 
 const background = require('../../assets/home/background.png');
 const headerArt = require('../../assets/home/header.png');
-const wordmark = require('../../assets/home/wordmark.png');
-const glasses = require('../../assets/home/glasses.png');
+const logoutIcon = require('../../assets/home/logout.png');
 const exerciseImage = require('../../assets/home/exercise-placeholder.png');
 const exerciseImages = {
   1: require('../../assets/home/exercises/squat.png'),
@@ -113,13 +113,18 @@ export default function HomeScreen() {
       <ScrollView contentContainerStyle={[styles.content, { paddingBottom: tabBarHeight }]}>
         <View style={styles.header}>
           <Image source={headerArt} resizeMode="stretch" style={styles.headerArt} />
-          <Image source={wordmark} resizeMode="contain" style={styles.wordmark} />
-          <Image
-            source={glasses}
-            resizeMode="contain"
-            pointerEvents="none"
-            style={styles.glasses}
-          />
+          {/* Кнопка выхода очищает сессию и открывает вход. */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Выйти"
+            testID="home_logout"
+            onPress={() => {
+              logoutUser().finally(() => navigate(routes.login));
+            }}
+            style={styles.logout}
+          >
+            <Image source={logoutIcon} resizeMode="contain" style={styles.logoutIcon} />
+          </Pressable>
         </View>
 
         <Text
@@ -268,7 +273,7 @@ const styles = StyleSheet.create({
   },
   header: {
     width: '100%',
-    aspectRatio: 1080 / 301,
+    aspectRatio: 1080 / 408,
     marginBottom: 8,
     overflow: 'visible',
   },
@@ -277,19 +282,17 @@ const styles = StyleSheet.create({
     width: '100%',
     height: '100%',
   },
-  wordmark: {
+  logout: {
     position: 'absolute',
-    left: 12,
-    top: '18%',
-    width: '46%',
-    height: '62%',
+    top: 15,
+    right: 12,
+    width: 47,
+    height: 47,
+    zIndex: 2,
   },
-  glasses: {
-    position: 'absolute',
-    right: '-60%',
-    top: '40%',
-    height: '90%',
-    aspectRatio: 530 / 226,
+  logoutIcon: {
+    width: '100%',
+    height: '100%',
   },
   listStatus: {
     marginHorizontal: 16,

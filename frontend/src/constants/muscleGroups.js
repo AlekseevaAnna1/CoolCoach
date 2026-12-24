@@ -8,7 +8,7 @@ export const MUSCLE_GROUPS = [
   { id: 'shoulders', label: 'Плечи' },
   { id: 'arms', label: 'Руки' },
   { id: 'core', label: 'Пресс' },
-  { id: 'full_body', label: 'Всё тело' },
+  // { id: 'full_body', label: 'Всё тело' },
 ];
 
 export const MUSCLE_FILTERS = [{ id: ALL_MUSCLES, label: 'Все' }, ...MUSCLE_GROUPS];

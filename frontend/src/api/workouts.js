@@ -41,6 +41,33 @@ function savedStart(value) {
   return formatStartedAt(shiftStartedAt(new Date()));
 }
 
+function savedRepCount(value) {
+  if (value == null || value === '') {
+    return null;
+  }
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) {
+    return null;
+  }
+  return Math.round(number);
+}
+
+function repQualityPayload(result) {
+  const statistics = result?.statistics;
+  if (!statistics || typeof statistics !== 'object') {
+    return {
+      correct_reps: null,
+      incorrect_reps: null,
+      unassessed_reps: null,
+    };
+  }
+  return {
+    correct_reps: savedRepCount(statistics.correct_reps),
+    incorrect_reps: savedRepCount(statistics.incorrect_reps),
+    unassessed_reps: savedRepCount(statistics.unassessed_reps),
+  };
+}
+
 export async function saveWorkout({
   exerciseId,
   startedAt,
@@ -62,6 +89,7 @@ export async function saveWorkout({
       started_at: savedStart(workout.started_at ?? startedAt),
       duration_sec: adjustedDuration(workout.duration_sec),
       total_reps: Number(workout.total_reps ?? workout.counter) || 0,
+      ...repQualityPayload(result),
       errors: workoutErrors(workout.errors),
     },
   });

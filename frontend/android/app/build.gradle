@@ -128,6 +128,8 @@ android {
         }
     }
     androidResources {
+        // @generated coolcoach-mediapipe noCompress .task
+        noCompress 'task'
         ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~'
     }
 }

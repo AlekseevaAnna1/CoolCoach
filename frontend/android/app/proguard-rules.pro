@@ -11,4 +11,12 @@
 -keep class com.swmansion.reanimated.** { *; }
 -keep class com.facebook.react.turbomodule.** { *; }
 
+# MediaPipe Tasks + expo-mediapipe-pose (release / R8)
+# https://github.com/google-ai-edge/mediapipe/issues/6138 — Graph.<clinit> / Flogger under R8
+-keep class com.google.mediapipe.** { *; }
+-keep class expo.modules.mediapipepose.** { *; }
+-dontwarn com.google.mediapipe.**
+-keep class com.google.common.flogger.** { *; }
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite { *; }
+
 # Add any project specific keep options here:

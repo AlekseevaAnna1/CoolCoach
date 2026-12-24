@@ -7,7 +7,9 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
-    "web": "expo start --web"
+    "web": "expo start --web",
+    "patch-mediapipe-android": "node scripts/patch-mediapipe-android.js",
+    "eas-build-post-install": "node scripts/patch-mediapipe-android.js"
   },
   "dependencies": {
     "expo": "~58.1.1",

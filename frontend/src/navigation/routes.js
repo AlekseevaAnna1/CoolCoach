@@ -19,8 +19,8 @@ export function subscribe(listener) {
 }
 
 // Call sites stay as navigate(routes.*, params).
-// Profile and Workout still have no screen.
-// Нижняя плашка вызывает routes.profile и routes.history.
+// Workout still has no screen.
+// Нижняя плашка вызывает routes.home и routes.history. Кнопка выхода на главной вызывает routes.login.
 export function navigate(route, params) {
   const nextParams = params ?? {};
   console.log(`navigate: ${route}`, nextParams);
